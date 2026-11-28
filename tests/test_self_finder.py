@@ -120,5 +120,37 @@ class TestWithRealParser(unittest.TestCase):
         self.assertEqual(self.snaps[-1]["pid"], ME)
 
 
+class TestWalkingPackets(unittest.TestCase):
+    def test_only_walking_sized_client_packets_count(self):
+        import socket
+        s = core.Session(type("War", (), {"RadarState": FakeState, "PureStreamEngine": FakeEngine}), lambda m: None)
+
+        def ip(size):
+            tcp = struct.pack("!HHIIBBHHH", 50000, 13328, 0, 0, 5 << 4, 0x18, 1000, 0, 0)
+            pl = bytes(size)
+            hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp) + size, 0, 0, 64, 6, 0,
+                              socket.inet_aton("10.0.0.2"), socket.inet_aton("1.1.1.1"))
+            return hdr + tcp + pl
+        for size in (31, 30, 29, 37, 42, 68, 22, 11):
+            s.handle(ip(size))
+        self.assertEqual(s.walk_pkts, 3)
+
+
+class FakeState:
+    def __init__(self):
+        import threading
+        self.lock = threading.Lock()
+        self.player_pos = None
+        self.cubes = {}
+
+
+class FakeEngine:
+    def __init__(self, state):
+        self.state = state
+
+    def feed_payload(self, *a):
+        pass
+
+
 if __name__ == "__main__":
     unittest.main()

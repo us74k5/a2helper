@@ -22,6 +22,7 @@ from PySide6.QtGui import (QColor, QFont, QGuiApplication, QPainter,
                            QPainterPath, QPen, QPolygonF)
 from PySide6.QtWidgets import QApplication, QWidget
 
+from .camera import Camera
 from .tracker import PositionTracker
 
 log = logging.getLogger("aion2helper")
@@ -204,8 +205,9 @@ def solve3(a, b):
 class Model(QObject):
     changed = Signal()
 
-    def __init__(self):
+    def __init__(self, camera=None):
         super().__init__()
+        self.camera = camera
         self.player = None
         self.cubes = []          # [eid, npc, x, y, z, name]
         self.packets = 0
@@ -215,26 +217,38 @@ class Model(QObject):
         self.last_snapshot = 0.0
         # The game doesn't send camera direction, so facing comes from movement.
         # PositionTracker drops (0,0,0) and other entities' readings and smooths facing.
-        self.tracker = PositionTracker()
+        self.tracker = PositionTracker(camera=camera)
         self.raw_player = None
         self.pid = None
+        self._moves = None      # the capture's count of your client's movement packets
 
     @property
     def heading(self):
+        """Forward for the arrow: where your camera looks once it's known, else your movement."""
+        yaw = self.camera.yaw() if self.camera else None
+        if yaw is not None:
+            return (math.cos(yaw), math.sin(yaw))
         return self.tracker.heading
 
     @property
     def heading_time(self):
+        if self.camera and self.camera.yaw() is not None:
+            return time.monotonic()
         return self.tracker.heading_time
 
     def on_snapshot(self, msg):
         if msg.get("pid") != self.pid:
             # the capture changed its mind about which character is you: start the track over
             self.pid = msg.get("pid")
-            self.tracker = PositionTracker()
+            self.tracker = PositionTracker(camera=self.camera)
+        moves = msg.get("mv")
+        if moves is not None:
+            if self._moves is not None and moves != self._moves:
+                self.tracker.note_movement()
+            self._moves = moves
         self.raw_player = tuple(msg["player"]) if msg.get("player") else None
         self.tracker.update(self.raw_player)
-        self.player = self.tracker.pos
+        self.player = self.tracker.estimate
         self.cubes = msg.get("cubes") or []
         self.packets = msg.get("pkts", self.packets)
         self.last_snapshot = time.monotonic()
@@ -244,6 +258,14 @@ class Model(QObject):
         self.status = text
         self.status_error = is_error
         self.changed.emit()
+
+    def advance(self) -> bool:
+        """Carry your estimated position forward between readings (call often)."""
+        if not self.tracker.advance():
+            return False
+        self.player = self.tracker.estimate
+        self.changed.emit()
+        return True
 
     def new_cube_ids(self):
         ids = {c[0] for c in self.cubes}
@@ -874,7 +896,8 @@ class OverlayController:
 
         self.settings = settings
         self.cfg = settings.data["overlay"]     # live: the windows edit it in place
-        self.model = Model()
+        self.camera = Camera(self.cfg["arrow"])  # fed by the key watcher (Linux)
+        self.model = Model(self.camera)
         self.bridge = Bridge()
         self.bridge.command.connect(self._on_command)
         self.bridge.snapshot.connect(self._on_snapshot)
@@ -887,6 +910,10 @@ class OverlayController:
         self.tick = QTimer()
         self.tick.timeout.connect(self._tick)  # keep "waiting" text fresh without new packets
         self.tick.start(500)
+        # your own movement between position readings, so the arrow and radar stay smooth
+        self.motion = QTimer()
+        self.motion.timeout.connect(self._advance)
+        self.motion.start(50)
 
     # -- life cycle
     def start(self) -> None:
@@ -948,6 +975,10 @@ class OverlayController:
         self.model.on_status(text, is_error)
         (log.warning if is_error else log.info)("capture: %s", text)
 
+    def _advance(self) -> None:
+        if self.model.advance():
+            self._sync_arrow()
+
     def _tick(self) -> None:
         self.radar.update()
         self.guide.update()
@@ -1008,6 +1039,13 @@ class OverlayController:
             self._sync_arrow()
             rng = float(self.cfg["arrow"].get("range_m", 150.0))
             return f"arrow on (pops up within {rng:.0f} m of a cube)" if on else "arrow off"
+        if cmd == "camera-start":
+            self.camera.start_calibration()
+            return "camera calibration: hold the right mouse button and turn one full circle"
+        if cmd == "camera-done":
+            reply = self.camera.finish_calibration()
+            self.save()
+            return reply
         if cmd == "arrow-mode":
             mode = "north" if self.cfg["arrow"].get("mode", "heading") == "heading" else "heading"
             self.cfg["arrow"]["mode"] = mode
@@ -1030,4 +1068,6 @@ class OverlayController:
                 "arrow_visible": bool(self.cfg["arrow"].get("visible", True)),
                 "arrow_showing": self.guide.isVisible(),
                 "arrow_range_m": float(self.cfg["arrow"].get("range_m", 150.0)),
-                "arrow_mode": self.cfg["arrow"].get("mode", "heading")}
+                "arrow_mode": self.cfg["arrow"].get("mode", "heading"),
+                "camera_calibrated": self.camera.calibrated, "camera_calibrating": self.camera.calibrating,
+                "camera_aligned": self.camera.yaw() is not None, "last_reply": self.last_reply}

@@ -90,8 +90,11 @@
     <h3>Show</h3>
     <div class="row">
       <button id="bRadar">Radar</button><button id="bArrow">Arrow</button><button id="bMap">Map layer</button>
-      <button id="bArrowMode" title="Point the arrow relative to the way you move, or to map-up"></button>
+      <button id="bArrowMode" title="Point the arrow relative to the way you look, or to map-up"></button>
     </div>
+    <h3>Camera</h3>
+    <p class="note linux-only">The game never says which way you're looking, so the arrow follows your mouse: hold the right mouse button and turn, as you do in game. Set it up once: press <b>Start</b>, face something easy to spot, hold the right mouse button and turn the camera <b>one full circle</b> until it's back in the same place, then press <b>Done</b>. After that, walk with W/A/S/D and dash or use a skill now and then: each real position lines the camera up with the map.</p>
+    <div class="row linux-only"><button id="bCam"></button><span class="note" id="camInfo"></span></div>
     <h3>Hotkeys</h3>
     <p class="note">These work while you play. The game still sees the key, so pick keys you don't use in game. × clears one.</p>
     <div class="grid">
@@ -260,11 +263,14 @@ function renderLive() {
   const t = $("ovToggle"); t.textContent = o.enabled ? "Turn overlay off" : "Turn overlay on"; t.className = o.enabled ? "" : "primary";
   pill("sPos", o.player ? "position: " + o.player.map((v) => Math.round(v / 100)).join(", ") + " m" : (o.packets ? "position: use a skill or dash" : "position: –"), o.player ? "ok" : "");
   pill("sCubes", "cubes: " + (o.enabled ? o.cubes : "–")); pill("sPk", "packets: " + (o.enabled ? o.packets : "–"));
-  pill("sFacing", "facing: " + (o.facing_known ? "known" : "move to learn it"));
+  pill("sFacing", "facing: " + (o.camera_aligned ? "camera" : o.facing_known ? "from movement" : "move to learn it"), o.camera_aligned ? "ok" : "");
   for (const [id, on, label] of [["bRadar", o.radar_visible, "Radar"], ["bArrow", o.arrow_visible, "Arrow"], ["bMap", o.map_visible, "Map layer"]]) {
     $(id).textContent = label + (on ? ": shown" : ": hidden"); $(id).className = on ? "on" : ""; $(id).disabled = !o.enabled; }
   $("bArrow").textContent = o.arrow_visible ? "Arrow: on (pops up within " + Math.round(o.arrow_range_m) + " m)" : "Arrow: off";
-  $("bArrowMode").textContent = "Arrow follows: " + (o.arrow_mode === "heading" ? "your movement" : "map-up"); $("bArrowMode").disabled = !o.enabled;
+  $("bArrowMode").textContent = "Arrow follows: " + (o.arrow_mode === "heading" ? (o.camera_calibrated ? "your camera" : "your movement") : "map-up"); $("bArrowMode").disabled = !o.enabled;
+  $("bCam").textContent = o.camera_calibrating ? "Done: I turned one full circle" : (o.camera_calibrated ? "Calibrate again" : "Start"); $("bCam").className = o.camera_calibrating ? "primary" : "";
+  $("camInfo").textContent = o.camera_calibrating ? "turning… hold the right mouse button and turn one full circle" :
+    !o.camera_calibrated ? ((o.last_reply || "").startsWith("hardly") ? o.last_reply : "not set up yet") : o.camera_aligned ? "following your camera" : "set up; walk with W and dash once to line it up with the map";
   $("bCal").textContent = o.calibrating ? "Save calibration" : "Calibrate now"; $("bCal").disabled = !o.enabled;
   $("calInfo").textContent = (o.calibration_points ? o.calibration_points + " point(s) saved, " : "not calibrated yet, ") + o.map_mode + " mode";
   $("parser").disabled = S.parser.fetching; $("parserNote").textContent = S.parser.fetching ? "downloading…" : S.parser.present ? "downloaded" : "not downloaded yet";
@@ -298,6 +304,7 @@ $("ovToggle").onclick = () => save("overlay", {enabled: !S.overlay.enabled});
 $("bRadar").onclick = () => overlayCmd("radar"); $("bArrow").onclick = () => overlayCmd("arrow");
 $("bMap").onclick = () => overlayCmd("map"); $("bArrowMode").onclick = () => overlayCmd("arrow-mode");
 $("bCal").onclick = () => overlayCmd("calibrate");
+$("bCam").onclick = () => run(async () => { await overlayCmd(S.overlay.camera_calibrating ? "camera-done" : "camera-start"); });
 $("bCalReset").onclick = () => { if (confirm("Clear the saved calibration points? You will need to click your arrow again.")) overlayCmd("calibrate-reset"); };
 $("charSave").onclick = () => save("overlay", {char: $("char").value});
 $("char").onkeydown = (e) => { if (e.key === "Enter") { $("char").blur(); save("overlay", {char: $("char").value}); } };

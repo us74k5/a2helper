@@ -12,6 +12,15 @@ Both used to drive the arrow directly. This tracker keeps one track:
   * facing is the direction over the last few metres of accepted path, not the
     last single step, and it is smoothed so one wobble can't flip it.
 
+The game only sends your position with skills, dashes and zone changes, so while
+you just walk the raw position freezes. Between readings the tracker estimates
+your own movement (dead reckoning): while your client is sending movement packets
+(``note_movement``), ``estimate`` moves along your facing at your walking speed,
+which is learned from how far real readings say you went. Every real reading
+snaps the estimate back onto it. ``pos`` stays the last real reading. Packets also
+flow while you fight in place, so when the readings show you stayed put the estimate
+stops until a reading shows you moving again.
+
 No Qt here, so it can be tested on its own.
 """
 from __future__ import annotations
@@ -30,25 +39,86 @@ STALE_S = 8.0               # no accepted reading for this long: trust candidate
 HEADING_MIN_CM = 200.0      # need this much straight-line travel before facing updates
 HEADING_WINDOW_CM = 600.0   # facing looks back along about this much path
 HEADING_SMOOTH = 0.5        # 0..1, share of each new facing estimate that is taken
+WALK_SPEED_CMPS = 650.0     # starting guess for walking speed (the parser's own figure)
+MIN_WALK_CMPS = 300.0       # learned speed stays within these
+MAX_WALK_CMPS = 1200.0
+MOVING_S = 0.35             # a movement packet this recently means you're still moving
+ALIGN_MIN_CM = 400.0        # both paths at least this long before they line up the camera
+ALIGN_RATIO = (0.5, 2.0)    # real distance / keyed distance must be about the same
+MAX_ESTIMATE_CM = 30000.0   # never estimate more than 300 m past the last real reading
+ESTIMATE_DOUBT = 0.4        # an estimate can be off by this share of how far it went (turns)
 
 
 class PositionTracker:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, camera=None):
         self.clock = clock
+        self.camera = camera        # camera.Camera: which way your keys walk you (optional)
         self.pos = None             # accepted position (x, y, z), cm
-        self.pos_time = 0.0
+        self.pos_time = 0.0         # last time a reading agreed with pos (repeats count)
+        self._changed = 0.0         # last time pos actually moved to a new reading
         self.heading = None         # unit (dx, dy)
         self.heading_time = 0.0
         self.rejected = 0           # how many readings were dropped (for status)
         self._path = deque()        # recent accepted points, for facing
         self._cands = []
+        # dead reckoning
+        self.estimate = None        # best guess of where you are now (x, y, z), cm
+        self.speed = WALK_SPEED_CMPS
+        self._last_move = -1e9      # when the last movement packet was seen
+        self._adv_time = 0.0        # estimate integrated up to this time
+        self._moved_s = 0.0         # seconds spent moving since the last real reading
+        self._est_cm = 0.0          # distance estimated since the last real reading
+        # since the last real reading: where the keys and camera say you walked, with the
+        # camera's map alignment left out (so the real path can tell us that alignment)
+        self._key_path = [0.0, 0.0]
+        self._unkeyed_cm = 0.0      # walking we can't put a key direction on
 
     # -- public
+    def note_movement(self):
+        """Your client sent a movement packet: you are moving right now."""
+        now = self.clock()
+        self.advance(now)
+        self._last_move = now
+
+    def advance(self, now=None):
+        """Move the estimate forward to now. Returns True if it moved."""
+        now = self.clock() if now is None else now
+        start, self._adv_time = self._adv_time, now
+        # only the part of [start, now] during which movement packets were still coming
+        moving = max(0.0, min(now, self._last_move + MOVING_S) - max(start, self._last_move))
+        if self.pos is None or moving <= 0.0:
+            return False
+        rel = self.camera.walk_rel() if self.camera else None
+        if rel is None and self.camera is not None and self.camera.rel_yaw() is not None:
+            return False                # keys let go: you stopped (packets trail off a moment later)
+        self._moved_s += moving
+        dist = self.speed * moving
+        if rel is None:
+            self._unkeyed_cm += dist
+        else:
+            self._key_path[0] += math.cos(rel) * dist
+            self._key_path[1] += math.sin(rel) * dist
+        if rel is not None and self.camera.yaw() is not None:
+            a = rel + self.camera.offset
+            way = (math.cos(a), math.sin(a))
+        elif self.heading is not None:
+            way = self.heading
+        else:
+            return False
+        if self._est_cm >= MAX_ESTIMATE_CM:
+            return False
+        step = min(dist, MAX_ESTIMATE_CM - self._est_cm)
+        self._est_cm += step
+        ex, ey, ez = self.estimate
+        self.estimate = (ex + way[0] * step, ey + way[1] * step, ez)
+        return True
+
     def update(self, raw):
         """Feed one raw reading (or None). Returns True if the tracked position changed."""
         if raw is None or (abs(raw[0]) < NULL_CM and abs(raw[1]) < NULL_CM):
             return False
         now = self.clock()
+        self.advance(now)
         raw = tuple(float(v) for v in raw)
         if self.pos is None:
             self._reset(raw, now)
@@ -56,9 +126,16 @@ class PositionTracker:
         if raw == self.pos:
             self.pos_time = now
             return False
-        dt = min(GAP_CAP_S, max(0.05, now - self.pos_time))
+        # A reading is yours if it is near enough the last one, or near enough where the
+        # estimate says you have walked to. The gate is never widened just because packets
+        # kept coming: in a fight they always do, and other entities nearby would get in.
+        # Measured from the last new reading: the capture repeats a frozen position in
+        # every snapshot, and those repeats say nothing about how far you've walked.
+        dt = min(GAP_CAP_S, max(0.05, now - self._changed))
         gate = MAX_SPEED_CMPS * dt + GATE_SLACK_CM
-        if _dist2d(raw, self.pos) <= gate:
+        near_est = self._est_cm > 0 and \
+            _dist2d(raw, self.estimate) <= gate + ESTIMATE_DOUBT * self._est_cm
+        if _dist2d(raw, self.pos) <= gate or near_est:
             self._cands.clear()
             self._accept(raw, now)
             return True
@@ -79,14 +156,47 @@ class PositionTracker:
         return False
 
     def _reset(self, raw, now):
-        self.pos, self.pos_time = raw, now
+        self.pos, self.pos_time, self._changed = raw, now, now
         self.heading = None
         self._path.clear()
         self._path.append(raw)
         self._cands.clear()
+        self._snap_estimate(raw)
+
+    def _snap_estimate(self, raw):
+        self.estimate = raw
+        self._moved_s = 0.0
+        self._est_cm = 0.0
+        self._key_path = [0.0, 0.0]
+        self._unkeyed_cm = 0.0
+
+    def _learn_camera(self, raw):
+        # the way you really went against the way your keys and camera said you walked
+        if not self.camera:
+            return
+        kx, ky = self._key_path
+        keyed = math.hypot(kx, ky)
+        real = _dist2d(raw, self.pos)
+        if keyed < ALIGN_MIN_CM or real < ALIGN_MIN_CM or self._unkeyed_cm > 0.25 * keyed:
+            return
+        if not ALIGN_RATIO[0] <= real / keyed <= ALIGN_RATIO[1]:
+            return                      # you turned in ways the mouse didn't show; don't learn
+        self.camera.learn_offset(math.atan2(raw[1] - self.pos[1], raw[0] - self.pos[0]) - math.atan2(ky, kx))
+
+    def _learn_speed(self, raw):
+        # how fast you really went while the movement packets said you were walking
+        # (straight-line distance, so a walk with turns reads slow and is left out)
+        if self._moved_s < 1.0:
+            return
+        seen = _dist2d(raw, self.pos) / self._moved_s
+        if MIN_WALK_CMPS * 0.5 <= seen <= MAX_WALK_CMPS * 1.5:
+            self.speed = min(MAX_WALK_CMPS, max(MIN_WALK_CMPS, 0.5 * self.speed + 0.5 * seen))
 
     def _accept(self, raw, now):
-        self.pos, self.pos_time = raw, now
+        self._learn_speed(raw)
+        self._learn_camera(raw)
+        self._snap_estimate(raw)
+        self.pos, self.pos_time, self._changed = raw, now, now
         self._path.append(raw)
         # keep about HEADING_WINDOW_CM of path behind the newest point
         total = 0.0

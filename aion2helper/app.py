@@ -10,6 +10,7 @@ import sys
 import threading
 
 from . import APP_NAME, __version__
+from .camera import WATCHED as CAMERA_KEYS
 from .keys import pretty
 from .settings import HOTKEY_NAMES, Settings, SettingsError, config_dir, data_dir
 
@@ -50,12 +51,12 @@ def setup_logging(debug: bool = False) -> RingHandler:
     return ring
 
 
-def make_watcher(on_key):
+def make_watcher(on_key, on_rel_x=None):
     if IS_WINDOWS:
         from .input_windows import WinWatcher
         return WinWatcher(on_key)
     from .input_linux import EvdevWatcher
-    return EvdevWatcher(on_key)
+    return EvdevWatcher(on_key, on_rel_x)
 
 
 def input_problem() -> str:
@@ -91,7 +92,7 @@ class Api:
     def watched_keys(self) -> set[str]:
         cfg = self.settings.data
         return {cfg["macro"]["trigger"], cfg["macro"]["toggle_key"]} | {
-            cfg["hotkeys"].get(n, "") for n in HOTKEY_NAMES} - {""}
+            cfg["hotkeys"].get(n, "") for n in HOTKEY_NAMES} - {""} | CAMERA_KEYS
 
     def post(self, path: str, body: dict):
         with self.lock:
@@ -123,7 +124,7 @@ class Api:
             if path == "/api/overlay":
                 cmd = body["cmd"]
                 if cmd not in ("map", "map-off", "calibrate", "calibrate-reset", "radar", "arrow",
-                               "arrow-mode", "restart-capture"):
+                               "arrow-mode", "restart-capture", "camera-start", "camera-done"):
                     raise SettingsError(f"unknown overlay command {cmd!r}")
                 self.overlay.post(cmd)
                 return {}
@@ -200,13 +201,14 @@ def run(open_browser: bool | None = None, debug: bool = False) -> int:
 
     def on_key(name: str, down: bool) -> None:
         macro.on_key(name, down)
+        overlay.camera.on_key(name, down)
         if down:
             hk = settings.data["hotkeys"]
             for cmd in HOTKEY_NAMES:
                 if hk.get(cmd) == name:
                     overlay.post(cmd)
 
-    watcher = make_watcher(on_key)
+    watcher = make_watcher(on_key, overlay.camera.on_rel_x)
 
     class Quitter(QObject):
         go = Signal()

@@ -6,7 +6,7 @@ after it has dropped root. It never sends or changes any traffic.
 Snapshots are dicts:
   {"t":"snap","player":[x,y,z] | None,"cubes":[[eid,npc_id,x,y,z,name],...],"pkts":n,"mv":n,"pid":n}
   ("pid": the entity ID taken to be you; a change means earlier positions were someone else's)
-  ("mv": how many movement packets your client has sent; the overlay estimates walking from it)
+  ("mv": how many walking packets your client has sent; the overlay estimates walking from it)
   {"t":"info","msg":"..."}   {"t":"error","msg":"..."}
 """
 
@@ -113,6 +113,11 @@ def iter_frames(payload: bytes):
         yield payload[body_at:body_at + body_len]
         at = body_at + body_len
 
+
+# Your client's own packets are encrypted; only their size is readable. In a real capture
+# (2026-11-28) walking sent a steady ~8/s of 29-31 byte payloads and nothing else did:
+# skills were 37 bytes, dashes 41-42 and 68-69, the 30 s heartbeat 22.
+WALK_SIZES = frozenset((29, 30, 31))
 
 OP_OWN_LIST = 0x3633        # server -> you: the effects on YOUR character (sent after a map load)
 OP_MAP_LOAD = 0x3621        # server: a new map is loading; entity IDs start over
@@ -251,6 +256,7 @@ class Session:
                 self._pin_self(before)
             self.engine.handle_frame = handle_frame   # the parser's nested calls go through here too
         self.pkts = 0
+        self.walk_pkts = 0
         self.min_dt = 1.0 / max_hz
         self.last_sent = 0.0
         self.last_key = None
@@ -269,6 +275,8 @@ class Session:
             return
         with self.feed_lock:
             self.pkts += 1
+            if dport in self.ports and len(payload) in WALK_SIZES:
+                self.walk_pkts += 1
             if dport in self.ports:
                 for body in iter_frames(payload):
                     self.finder.on_c2s(body)
@@ -301,7 +309,7 @@ class Session:
             pos = self.state.player_pos
             cubes = [[c.entity_id, c.npc_id, round(c.x, 1), round(c.y, 1), round(c.z, 1), c.name]
                      for c in self.state.cubes.values()]
-            moves = getattr(self.state, "c2s_step_count", None)
+            moves = self.walk_pkts
             pid = getattr(self.state, "player_entity_id", None)
         payload = {"t": "snap", "player": [round(v, 1) for v in pos] if pos else None, "cubes": cubes,
                    "pid": pid}

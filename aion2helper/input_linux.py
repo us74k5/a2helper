@@ -12,7 +12,7 @@ import select
 import threading
 import time
 
-from .linux_evdev import CODES, EV_KEY, InputDevice, UInputDevice, list_devices
+from .linux_evdev import CODES, EV_KEY, EV_REL, REL_X, InputDevice, UInputDevice, list_devices
 
 log = logging.getLogger("aion2helper")
 
@@ -76,8 +76,9 @@ class UInputOutput:
 class EvdevWatcher:
     """Calls on_key(name, down) when a watched key or button changes, on any keyboard or mouse."""
 
-    def __init__(self, on_key):
+    def __init__(self, on_key, on_rel_x=None):
         self.on_key = on_key
+        self.on_rel_x = on_rel_x    # sideways mouse movement (for the camera), or None
         self._keys: dict[int, str] = {}
         self._devices: dict[str, object] = {}
         self._pressed: dict[tuple[str, int], bool] = {}
@@ -215,6 +216,9 @@ class EvdevWatcher:
                     self._drop(path)
                     continue
                 for etype, code, value in events:
+                    if etype == EV_REL and code == REL_X and self.on_rel_x:
+                        self.on_rel_x(value)
+                        continue
                     if etype != EV_KEY or value not in (0, 1):  # 2 = key repeat
                         continue
                     name = self._keys.get(code)
