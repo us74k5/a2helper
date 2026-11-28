@@ -223,6 +223,7 @@ class Model(QObject):
         self.tracker = PositionTracker(camera=camera)
         self.raw_player = None
         self.pid = None
+        self._fix = None
         self._moves = None      # the capture's count of your client's movement packets
 
     @property
@@ -250,7 +251,10 @@ class Model(QObject):
                 self.tracker.note_movement()
             self._moves = moves
         self.raw_player = tuple(msg["player"]) if msg.get("player") else None
-        self.tracker.update(self.raw_player)
+        fix = msg.get("fix")
+        new_fix = fix is not None and fix != self._fix
+        self._fix = fix
+        self.tracker.update(self.raw_player, trusted=bool(msg.get("own")), new_fix=new_fix)
         self.player = self.tracker.estimate
         self.cubes = msg.get("cubes") or []
         self.packets = msg.get("pkts", self.packets)

@@ -19,6 +19,7 @@ import threading
 import time
 
 ETH_P_IP = 0x0800
+ETH_P_ALL = 0x0003
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -32,8 +33,10 @@ def emit(obj) -> None:
 
 def open_raw_socket() -> socket.socket:
     # SOCK_DGRAM strips the link-layer header, so every interface type
-    # (ethernet, wifi, tun/VPN) hands us a bare IPv4 packet.
-    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(ETH_P_IP))
+    # (ethernet, wifi, tun/VPN) hands us a bare network packet. ETH_P_ALL, not ETH_P_IP: Linux
+    # hands packets this machine SENDS only to all-protocol sockets, and your client's packets
+    # (walking, skills) are needed too. Non-IPv4 packets are skipped in the loop.
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(ETH_P_ALL))
     s.settimeout(1.0)
     return s
 
@@ -116,7 +119,9 @@ def main() -> None:
     last_heartbeat = time.monotonic()
     while True:
         try:
-            session.handle(sock.recv(65535))
+            data, addr = sock.recvfrom(65535)
+            if addr[1] == ETH_P_IP:
+                session.handle(data)
         except socket.timeout:
             pass
         except InterruptedError:

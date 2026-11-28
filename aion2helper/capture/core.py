@@ -4,8 +4,10 @@ This file is also installed root-owned next to the Linux capture helper, which i
 after it has dropped root. It never sends or changes any traffic.
 
 Snapshots are dicts:
-  {"t":"snap","player":[x,y,z] | None,"cubes":[[eid,npc_id,x,y,z,name],...],"pkts":n,"mv":n,"pid":n}
-  ("pid": the entity ID taken to be you; a change means earlier positions were someone else's)
+  {"t":"snap","player":[x,y,z] | None,"cubes":[[eid,npc_id,x,y,z,name],...],"pkts":n,"mv":n,
+   "pid":n,"fix":n,"own":bool}
+  ("pid": your entity ID; "fix": counts your real positions, so a new one is seen even at the
+   same spot; "own": the position is certainly yours, from OwnPosition)
   ("mv": how many walking packets your client has sent; the overlay estimates walking from it)
   {"t":"info","msg":"..."}   {"t":"error","msg":"..."}
 """
@@ -119,88 +121,84 @@ def iter_frames(payload: bytes):
 # skills were 37 bytes, dashes 41-42 and 68-69, the 30 s heartbeat 22.
 WALK_SIZES = frozenset((29, 30, 31))
 
-OP_OWN_LIST = 0x3633        # server -> you: the effects on YOUR character (sent after a map load)
-OP_MAP_LOAD = 0x3621        # server: a new map is loading; entity IDs start over
-OP_ACTION = frozenset(range(14096, 14161)) | {14378, 14379, 14380, 14340}  # an entity moved or acted
-OP_SKILL_REQ = 0x3800       # you -> server: use a skill
-OP_TARGET_REQ = 0x3833      # you -> server: select a target
-VOTE_WINDOW_S = 0.6         # the server's answer to your skill arrives within this
-VOTE_ROUNDS = 8             # judge from your last few skill presses
-VOTE_MIN = 4                # ...needing at least this many
-VOTE_WIN = 0.75             # you show up after at least this share of them
-VOTE_RUNNER_UP = 0.5        # and nobody else after more than this share
+OP_BUFF_A = 0x382A          # 2a 38: an effect landed; ends with the CASTER's id, then x y z
+OP_BUFF_B = 0x382B          # 2b 38: an effect changed; same tail idea
+OP_MAP_LOAD = 0x3621        # 21 36: map load: load count, map id, u32, u32, x y z (yours)
+OP_TELEPORT = 0x3623        # 23 36: placed after a teleport: 6 bytes, x y z (yours)
+CASTER_WINDOW = 12          # the caster's id sits within this many bytes before x y z
+SWITCH_FACTOR = 2           # another id must self-buff this many times more often to take over
 
 
-class SelfFinder:
-    """Works out which entity is your character without being told its name.
+def varint(v: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        out.append(b | (0x80 if v else 0))
+        if not v:
+            return bytes(out)
 
-    * The server sends your own effect list on every map load: that names you outright.
-    * Starting mid-game, it's learned from your skill presses: the entity that acts right after
-      most of them is you. Your selected target is left out, and if anything else keeps pace
-      with you, nothing is decided (a wrong lock is worse than none).
+
+def _xyz(body: bytes, at: int):
+    if at < 0 or at + 12 > len(body):
+        return None
+    x, y, z = struct.unpack_from("<fff", body, at)
+    if all(v == v and abs(v) < 500000.0 for v in (x, y, z)) and (abs(x) > 100 or abs(y) > 100):
+        return (x, y, z)
+    return None
+
+
+class OwnPosition:
+    """Your position, only from records that are certainly about you.
+
+    The parser takes the position at the end of every effect record whose first id is you. But
+    that position is the CASTER's: a mob debuffing you gave the mob's spot as yours, so your
+    position jumped between you and whatever hit you, and real dashes then looked like
+    impossible jumps. (AION 2 cube radars documented this; a real capture here agrees: each
+    dash sent an effect record whose caster was you, with your position.)
+
+    * You are the entity that keeps casting effects on itself (dashes, self-buffs). Counted
+      per map; another entity takes over only by doing it clearly more often.
+    * Positions come from effect records you cast, map loads and teleports.
     """
 
-    def __init__(self, clock=time.monotonic):
-        self.clock = clock
-        self.own = None             # entity ID from your own effect list
-        self.voted = None           # entity ID from your skill presses
-        self.target = None
-        self._window = None         # (opened at, entities seen since)
-        self._rounds = []
-
-    @property
-    def entity(self):
-        return self.own or self.voted
-
-    def on_c2s(self, body: bytes) -> None:
-        if len(body) < 3:
-            return
-        op = body[0] | body[1] << 8
-        now = self.clock()
-        if op == OP_TARGET_REQ:
-            try:
-                self.target = read_varint(body, 3)[0] or None
-            except ValueError:
-                pass
-        elif op == OP_SKILL_REQ:
-            self._close_window()
-            self._window = (now, set())
+    def __init__(self):
+        self.me = None
+        self.pos = None
+        self.fixes = 0              # how many positions were taken (a new one = a new fix)
+        self._counts = {}
 
     def on_s2c(self, body: bytes) -> None:
         if len(body) < 3:
             return
         op = body[0] | body[1] << 8
-        try:
-            eid = read_varint(body, 2)[0]
-        except ValueError:
-            return
         if op == OP_MAP_LOAD:
-            self.own = self.voted = self.target = self._window = None
-            self._rounds.clear()
-        elif op == OP_OWN_LIST and eid > 100:
-            self.own = eid
-        elif op in OP_ACTION and eid > 100 and self._window is not None:
-            if self.clock() - self._window[0] > VOTE_WINDOW_S:
-                self._close_window()
-            elif eid != self.target:
-                self._window[1].add(eid)
+            self._counts.clear()    # entity ids start over on a new map
+            self.me = None
+            self._take(_xyz(body, 2 + 16))
+        elif op == OP_TELEPORT:
+            self._take(_xyz(body, 2 + 6))
+        elif op in (OP_BUFF_A, OP_BUFF_B) and len(body) >= 2 + 12 + 3:
+            try:
+                target = read_varint(body, 2)[0]
+            except ValueError:
+                return
+            tail = body[-12 - CASTER_WINDOW:-12]
+            if target > 100 and varint(target) + b"\x01" in tail:
+                self._count(target)         # it cast an effect on itself
+            if self.me is not None and varint(self.me) + b"\x01" in tail:
+                self._take(_xyz(body, len(body) - 12))
 
-    def _close_window(self):
-        if self._window is None:
-            return
-        self._rounds.append(self._window[1])
-        self._window = None
-        del self._rounds[:-VOTE_ROUNDS]
-        if len(self._rounds) < VOTE_MIN:
-            return
-        counts = {}
-        for seen in self._rounds:
-            for eid in seen:
-                counts[eid] = counts.get(eid, 0) + 1
-        ranked = sorted(counts.values(), reverse=True) + [0, 0]
-        n = len(self._rounds)
-        if ranked[0] >= VOTE_WIN * n and ranked[1] <= VOTE_RUNNER_UP * n:
-            self.voted = max(counts, key=counts.get)
+    def _count(self, eid: int) -> None:
+        n = self._counts[eid] = self._counts.get(eid, 0) + 1
+        if self.me is None or (eid != self.me and n >= SWITCH_FACTOR * max(1, self._counts.get(self.me, 0))
+                               and n >= 3):
+            self.me = eid
+
+    def _take(self, xyz) -> None:
+        if xyz is not None:
+            self.pos = xyz
+            self.fixes += 1
 
 
 def load_parser(parser_dir: str):
@@ -244,16 +242,13 @@ class Session:
         self.state.target_char_name = char.strip()
         self.engine = war.PureStreamEngine(self.state)
         self.state.on_update_callback = self.mark
-        # Without a character name the parser guesses which entity is you and can latch onto
-        # someone else; SelfFinder works it out and pins the parser to it.
-        self.finder = SelfFinder()
+        # Your position is read here, not taken from the parser (see OwnPosition).
+        self.own = OwnPosition()
         orig = getattr(self.engine, "handle_frame", None)
         if orig is not None:
             def handle_frame(body, *a, **k):
-                before = getattr(self.state, "player_entity_id", None)
-                self.finder.on_s2c(body)
+                self.own.on_s2c(body)
                 orig(body, *a, **k)
-                self._pin_self(before)
             self.engine.handle_frame = handle_frame   # the parser's nested calls go through here too
         self.pkts = 0
         self.walk_pkts = 0
@@ -277,42 +272,25 @@ class Session:
             self.pkts += 1
             if dport in self.ports and len(payload) in WALK_SIZES:
                 self.walk_pkts += 1
-            if dport in self.ports:
-                for body in iter_frames(payload):
-                    self.finder.on_c2s(body)
             try:
                 self.engine.feed_payload(src, sport, dst, dport, payload)
             except Exception:
                 pass
-
-    def _pin_self(self, before) -> None:
-        eid = self.finder.entity
-        st = self.state
-        if eid is None:
-            return
-        if getattr(st, "player_entity_id", None) != eid or not getattr(st, "player_id_locked", True):
-            # your own effect list beats everything; a vote doesn't override a name lock
-            if self.finder.own != eid and getattr(st, "player_id_locked", False):
-                return
-            st.set_player_id(eid, lock=True, force=True)
-            self.dirty = True
-        if before is not None and before != eid:
-            with st.lock:
-                st.player_pos = None    # that was someone else's position
-            self.dirty = True
 
     def maybe_send(self, force: bool = False) -> None:
         now = time.monotonic()
         if not (self.dirty or force) or (now - self.last_sent < self.min_dt and not force):
             return
         with self.state.lock:
-            pos = self.state.player_pos
+            parser_pos = self.state.player_pos
             cubes = [[c.entity_id, c.npc_id, round(c.x, 1), round(c.y, 1), round(c.z, 1), c.name]
                      for c in self.state.cubes.values()]
             moves = self.walk_pkts
-            pid = getattr(self.state, "player_entity_id", None)
+        own = self.own
+        # until a record of yours arrives, the parser's guess (zone entry is reliable there)
+        pos = own.pos or parser_pos
         payload = {"t": "snap", "player": [round(v, 1) for v in pos] if pos else None, "cubes": cubes,
-                   "pid": pid}
+                   "pid": own.me, "fix": own.fixes, "own": own.pos is not None}
         if moves is not None:
             payload["mv"] = moves   # your client's movement packets: the overlay estimates walking from them
         key = json.dumps(payload, sort_keys=True)

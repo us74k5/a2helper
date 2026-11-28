@@ -43,6 +43,7 @@ WALK_SPEED_CMPS = 650.0     # starting guess for walking speed (the parser's own
 MIN_WALK_CMPS = 300.0       # learned speed stays within these
 MAX_WALK_CMPS = 1200.0
 MOVING_S = 0.35             # a movement packet this recently means you're still moving
+TELEPORT_CM = 30000.0       # a trusted reading this far away is a teleport: start over
 ALIGN_MIN_CM = 400.0        # both paths at least this long before they line up the camera
 ALIGN_RATIO = (0.5, 2.0)    # real distance / keyed distance must be about the same
 MAX_ESTIMATE_CM = 30000.0   # never estimate more than 300 m past the last real reading
@@ -117,8 +118,12 @@ class PositionTracker:
         self.estimate = (ex + way[0] * step, ey + way[1] * step, ez)
         return True
 
-    def update(self, raw):
-        """Feed one raw reading (or None). Returns True if the tracked position changed."""
+    def update(self, raw, trusted=False, new_fix=False):
+        """Feed one raw reading (or None). Returns True if the tracked position changed.
+
+        trusted: the capture is certain it's yours (your own effect records, map loads), so
+        no gate: a dash or glide snaps you there. new_fix: it's a fresh reading even if it
+        repeats the last spot (you dashed in place), so the estimate snaps back too."""
         if raw is None or (abs(raw[0]) < NULL_CM and abs(raw[1]) < NULL_CM):
             return False
         now = self.clock()
@@ -126,6 +131,16 @@ class PositionTracker:
         raw = tuple(float(v) for v in raw)
         if self.pos is None:
             self._reset(raw, now)
+            return True
+        if trusted:
+            if raw == self.pos and not new_fix:
+                self.pos_time = now
+                return False
+            self._cands.clear()
+            if _dist2d(raw, self.pos) > TELEPORT_CM:
+                self._reset(raw, now)       # teleport or map change
+            else:
+                self._accept(raw, now)
             return True
         if raw == self.pos:
             self.pos_time = now
