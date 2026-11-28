@@ -30,18 +30,23 @@ def available() -> str:
 
 
 class MinimapFeed:
+    RETRY_S = 30.0
+
     def __init__(self, on_cone, on_status):
         self.on_cone = on_cone          # (screen degrees: 0 = right, 90 = down)
         self.on_status = on_status      # (text, is_error)
         self.proc = None
         self._last = None
         self._pending = None
+        self._region = DEFAULT_REGION
+        self._stopped = True
 
     @property
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
     def start(self, region=DEFAULT_REGION) -> None:
+        self._region, self._stopped = region, False
         if self.running:
             return
         why = available()
@@ -58,6 +63,7 @@ class MinimapFeed:
         threading.Thread(target=self._read, args=(self.proc,), name="minimap", daemon=True).start()
 
     def stop(self) -> None:
+        self._stopped = True
         p, self.proc = self.proc, None
         if p is not None and p.poll() is None:
             p.terminate()
@@ -78,8 +84,16 @@ class MinimapFeed:
                     self.on_cone(float(deg))
             elif msg.get("t") in ("info", "error"):
                 self.on_status(msg.get("msg", ""), msg["t"] == "error")
-        if proc is self.proc:
-            self.on_status("the minimap reader stopped", True)
+        if proc is self.proc and not self._stopped:
+            self.on_status(f"the minimap reader stopped; trying again in {self.RETRY_S:.0f} s", True)
+            t = threading.Timer(self.RETRY_S, self._retry, args=(proc,))
+            t.daemon = True
+            t.start()
+
+    def _retry(self, dead) -> None:
+        if self.proc is dead and not self._stopped:
+            self.proc = None
+            self.start(self._region)
 
     def _steady(self, deg: float) -> bool:
         if self._last is None or _gap(deg, self._last) <= JUMP_DEG:

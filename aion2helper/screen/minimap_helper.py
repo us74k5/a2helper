@@ -97,9 +97,11 @@ class Portal:
                                       "arrow can read your minimap"})
         try:
             body = self.request("Start", [("o", session), ("s", "")], {}, DIALOG_WAIT)
-        except PortalError:
-            if tok:
-                os.remove(token_path)   # stale; the next start asks again
+        except PortalError as e:
+            # Only a real "no" means the saved permission is useless. A dialog nobody saw
+            # (behind the game) times out; keep the permission for the next try.
+            if tok and "declined" in str(e):
+                os.remove(token_path)
             raise
         if "restore_token" in body:
             os.makedirs(os.path.dirname(token_path), exist_ok=True)

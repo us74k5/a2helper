@@ -9,6 +9,7 @@ It needs the game in borderless windowed mode (and on Linux, KDE desktop mode, n
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -23,6 +24,7 @@ from PySide6.QtGui import (QColor, QFont, QGuiApplication, QPainter,
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .camera import Camera
+from .settings import data_dir
 from .screen.feed import DEFAULT_REGION, screen_to_map_angle
 from .tracker import PositionTracker
 
@@ -989,6 +991,7 @@ class OverlayController:
         (log.warning if is_error else log.info)("capture: %s", text)
 
     def _on_cone(self, deg: float) -> None:
+        self._cone_deg = deg
         yaw = screen_to_map_angle(deg, self.cfg["map"]["m"])
         if yaw is not None:
             self.camera.set_cone(yaw)
@@ -1001,6 +1004,36 @@ class OverlayController:
     def _advance(self) -> None:
         if self.model.advance():
             self._sync_arrow()
+        self._ticks = getattr(self, "_ticks", 0) + 1
+        if self._ticks % 4 == 0 and self.model.cubes:
+            self._trace()
+
+    def _trace(self) -> None:
+        """Five times a second while a cube is known: what the arrow is working from, so a bad
+        walk to a cube can be looked at afterwards (data folder, arrow-trace.jsonl)."""
+        m = self.model
+        try:
+            near = m.nearest()
+            tgt = self.guide._target() if near else None
+            yaw = self.camera.yaw()
+            r = lambda v: None if v is None else [round(x) for x in v]   # noqa: E731
+            row = {"t": round(time.time(), 2),
+                   "cone_deg": getattr(self, "_cone_deg", None), "cone_fresh": self.camera.cone_fresh,
+                   "cam_yaw": None if yaw is None else round(math.degrees(yaw), 1),
+                   "keys": sorted(self.camera.keys), "moves": m._moves, "pid": m.pid,
+                   "raw": r(m.raw_player), "fix": r(m.tracker.pos), "est": r(m.player),
+                   "speed": round(m.tracker.speed), "cube": r(near[2:5]) if near else None,
+                   "arrow_deg": None if not tgt else round(math.degrees(tgt[0]), 1),
+                   "dist_m": None if not tgt else round(tgt[2], 1), "relative": bool(tgt and tgt[4]),
+                   "shown": self.guide.isVisible()}
+            path = data_dir() / "arrow-trace.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size > 8_000_000:
+                path.replace(path.with_suffix(".old.jsonl"))
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+        except Exception as e:      # tracing must never break the overlay
+            log.debug("trace: %s", e)
 
     def _tick(self) -> None:
         self.radar.update()
