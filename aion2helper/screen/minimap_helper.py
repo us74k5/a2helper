@@ -1,0 +1,215 @@
+"""Watches the minimap's view cone and prints which way your camera looks (Linux, GNOME/KDE Wayland).
+
+Runs under the system Python (it needs PyGObject and GStreamer, which the desktop already has),
+started by the overlay. One screen-share stream through the desktop portal stays open; only the
+minimap's corner of each frame is read. The first start shows the desktop's "share your screen"
+question once; the answer is remembered (restore token in the helper's config folder).
+
+Prints one JSON line per reading on stdout:
+  {"t":"cone","deg":<0..360, 0 = screen right, 90 = screen down>|null,"score":n}
+  {"t":"info"|"error","msg":"..."}
+  --once PATH: also saves the minimap crop as a PPM image there and exits.
+
+It only looks at the screen; it never sends input or touches the game.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+import gi  # noqa: E402
+
+gi.require_version("Gio", "2.0")
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst  # noqa: E402
+
+from aion2helper.screen.cone import read_cone  # noqa: E402
+
+PORTAL = "org.freedesktop.portal.Desktop"
+ROOT = "/org/freedesktop/portal/desktop"
+SC = "org.freedesktop.portal.ScreenCast"
+DIALOG_WAIT = 120
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+class PortalError(RuntimeError):
+    pass
+
+
+class Portal:
+    def __init__(self):
+        Gst.init(None)
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        self.responses = {}
+        self.n = 0
+        self.bus.signal_subscribe(PORTAL, "org.freedesktop.portal.Request", "Response", None, None,
+                                  Gio.DBusSignalFlags.NONE, self._on_response, None)
+
+    def _on_response(self, conn, snd, path, iface, sig, params, data):
+        self.responses[path] = params.unpack()
+
+    def request(self, method, args, opts, wait=15):
+        self.n += 1
+        token = f"a2h{os.getpid()}_{self.n}"
+        opts["handle_token"] = GLib.Variant("s", token)
+        handle = f"/org/freedesktop/portal/desktop/request/{self.sender}/{token}"
+        sig = "(" + "".join(a[0] for a in args) + "a{sv})"
+        self.bus.call_sync(PORTAL, ROOT, SC, method, GLib.Variant(sig, tuple(a[1] for a in args) + (opts,)),
+                           None, Gio.DBusCallFlags.NONE, 30000, None)
+        deadline = time.monotonic() + wait
+        ctx = GLib.MainContext.default()
+        while handle not in self.responses and time.monotonic() < deadline:
+            while ctx.iteration(False):
+                pass
+            time.sleep(0.05)
+        if handle not in self.responses:
+            raise PortalError(f"the desktop didn't answer {method}")
+        code, body = self.responses.pop(handle)
+        if code != 0:
+            raise PortalError("screen sharing was declined" if code == 1 else f"{method} failed ({code})")
+        return body
+
+    def open_stream(self, token_path):
+        self.n += 1
+        session = self.request("CreateSession", [], {
+            "session_handle_token": GLib.Variant("s", f"a2hs{os.getpid()}_{self.n}")})["session_handle"]
+        src = {"types": GLib.Variant("u", 1), "multiple": GLib.Variant("b", False),
+               "cursor_mode": GLib.Variant("u", 1), "persist_mode": GLib.Variant("u", 2)}
+        tok = None
+        if os.path.exists(token_path):
+            tok = open(token_path).read().strip() or None
+        if tok:
+            src["restore_token"] = GLib.Variant("s", tok)
+        self.request("SelectSources", [("o", session)], src)
+        if not tok:
+            emit({"t": "info", "msg": "Allow screen sharing in the desktop's dialog (once) so the "
+                                      "arrow can read your minimap"})
+        try:
+            body = self.request("Start", [("o", session), ("s", "")], {}, DIALOG_WAIT)
+        except PortalError:
+            if tok:
+                os.remove(token_path)   # stale; the next start asks again
+            raise
+        if "restore_token" in body:
+            os.makedirs(os.path.dirname(token_path), exist_ok=True)
+            with open(token_path, "w") as f:
+                f.write(body["restore_token"])
+        node = int(body["streams"][0][0])
+        reply, fds = self.bus.call_with_unix_fd_list_sync(
+            PORTAL, ROOT, SC, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (session, {})),
+            GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 30000, None, None)
+        return fds.get(reply.unpack()[0]), node
+
+
+class Frames:
+    """Keeps only the newest frame's minimap crop (BGRx rows, as bytes)."""
+
+    def __init__(self, fd, node, region):
+        self.region = region            # fractions of the monitor: x, y, w, h
+        self.lock = threading.Lock()
+        self.latest = None              # (width, height, bytes)
+        self.count = 0
+        self.pipeline = Gst.parse_launch(
+            f"pipewiresrc fd={fd} path={node} ! videoconvert ! video/x-raw,format=BGRx ! "
+            "appsink name=sink max-buffers=1 drop=true sync=false")
+        self.sink = self.pipeline.get_by_name("sink")
+        self.pipeline.set_state(Gst.State.PLAYING)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        while True:
+            sample = self.sink.emit("try-pull-sample", Gst.SECOND // 2)
+            if sample is None:
+                if self.sink.get_property("eos"):
+                    return
+                continue
+            s = sample.get_caps().get_structure(0)
+            w, h = s.get_value("width"), s.get_value("height")
+            buf = sample.get_buffer()
+            ok, info = buf.map(Gst.MapFlags.READ)
+            if not ok:
+                continue
+            try:
+                data = info.data
+                stride = info.size // h
+                fx, fy, fw, fh = self.region
+                x0, y0 = int(fx * w), int(fy * h)
+                cw, ch = max(8, int(fw * w)), max(8, int(fh * h))
+                crop = b"".join(data[(y0 + row) * stride + x0 * 4:(y0 + row) * stride + (x0 + cw) * 4]
+                                for row in range(ch))
+            finally:
+                buf.unmap(info)
+            with self.lock:
+                self.latest = (cw, ch, crop)
+                self.count += 1
+
+
+def cone_of(crop):
+    w, h, px = crop
+
+    def luma(x, y):
+        xi, yi = int(x), int(y)
+        if 0 <= xi < w and 0 <= yi < h:
+            i = (yi * w + xi) * 4
+            return (29 * px[i] + 150 * px[i + 1] + 77 * px[i + 2]) >> 8
+        return 0
+    return read_cone(luma, w / 2, h / 2, min(w, h) / 2 * 0.9)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--region", default="0.793,0.151,0.199,0.304",
+                    help="minimap area as fractions of the monitor: x,y,w,h")
+    ap.add_argument("--token", default=os.path.expanduser("~/.config/aion2-helper/screencast_token"))
+    ap.add_argument("--hz", type=float, default=15.0)
+    ap.add_argument("--once", help="save the minimap crop (PPM) here, print one reading, exit")
+    args = ap.parse_args()
+    region = tuple(float(v) for v in args.region.split(","))
+    try:
+        fd, node = Portal().open_stream(args.token)
+    except (PortalError, GLib.Error) as e:
+        emit({"t": "error", "msg": f"can't read the minimap: {e}"})
+        return 1
+    frames = Frames(fd, node, region)
+    end = time.monotonic() + 10
+    while frames.latest is None and time.monotonic() < end:
+        time.sleep(0.05)
+    if frames.latest is None:
+        emit({"t": "error", "msg": "screen sharing started but sent no picture"})
+        return 1
+    emit({"t": "info", "msg": "reading the minimap"})
+    if args.once:
+        w, h, px = frames.latest
+        rgb = bytearray(w * h * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = px[2::4], px[1::4], px[0::4]
+        with open(args.once, "wb") as f:
+            f.write(b"P6 %d %d 255\n" % (w, h) + bytes(rgb))
+    period = 1.0 / args.hz
+    last = -1
+    while True:
+        t0 = time.monotonic()
+        with frames.lock:
+            crop, n = frames.latest, frames.count
+        if n != last:
+            last = n
+            got = cone_of(crop)
+            emit({"t": "cone", "deg": round(got[0], 1) if got else None,
+                  "score": round(got[1], 1) if got else 0})
+            if args.once:
+                return 0
+        time.sleep(max(0.0, period - (time.monotonic() - t0)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

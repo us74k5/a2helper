@@ -93,7 +93,9 @@
       <button id="bArrowMode" title="Point the arrow relative to the way you look, or to map-up"></button>
     </div>
     <h3>Camera</h3>
-    <p class="note linux-only">The game never says which way you're looking, so the arrow follows your mouse, the way your camera does. Set it up once: press <b>Start</b>, face something easy to spot, move the mouse to turn the camera <b>one full circle</b> until it's back in the same place, then press <b>Done</b>. After that, walk with W/A/S/D and dash or use a skill now and then: each real position lines the camera up with the map.</p>
+    <p class="note linux-only">The game never says which way you're looking, so the arrow reads it from the light view cone on your minimap, about 15 times a second. The first time, your desktop asks to share your screen: allow it (only the minimap corner is read, nothing is recorded). Keep the minimap in its usual top-right place.</p>
+    <div class="row linux-only"><span class="pill stat" id="sMinimap">minimap: –</span></div>
+    <p class="note linux-only">Optional, for smoother turning between minimap readings: press <b>Start</b>, turn the camera <b>one full circle</b> with the mouse, then press <b>Done</b>.</p>
     <div class="row linux-only"><button id="bCam"></button><span class="note" id="camInfo"></span></div>
     <h3>Hotkeys</h3>
     <p class="note">These work while you play. The game still sees the key, so pick keys you don't use in game. × clears one.</p>
@@ -268,9 +270,11 @@ function renderLive() {
     $(id).textContent = label + (on ? ": shown" : ": hidden"); $(id).className = on ? "on" : ""; $(id).disabled = !o.enabled; }
   $("bArrow").textContent = o.arrow_visible ? "Arrow: on (pops up within " + Math.round(o.arrow_range_m) + " m)" : "Arrow: off";
   $("bArrowMode").textContent = "Arrow follows: " + (o.arrow_mode === "heading" ? (o.camera_calibrated ? "your camera" : "your movement") : "map-up"); $("bArrowMode").disabled = !o.enabled;
+  pill("sMinimap", "minimap: " + (!o.enabled ? "–" : o.minimap_reading ? "reading your camera" : (o.minimap_status || "starting…")),
+    o.minimap_reading ? "ok" : o.minimap_error ? "bad" : "");
   $("bCam").textContent = o.camera_calibrating ? "Done: I turned one full circle" : (o.camera_calibrated ? "Calibrate again" : "Start"); $("bCam").className = o.camera_calibrating ? "primary" : "";
   $("camInfo").textContent = o.camera_calibrating ? "turning… turn the camera one full circle with the mouse" :
-    !o.camera_calibrated ? ((o.last_reply || "").startsWith("hardly") ? o.last_reply : "not set up yet") : o.camera_aligned ? "following your camera" : "set up; walk with W and dash once to line it up with the map";
+    !o.camera_calibrated ? ((o.last_reply || "").startsWith("hardly") ? o.last_reply : "not set up (optional)") : "set up";
   $("bCal").textContent = o.calibrating ? "Save calibration" : "Calibrate now"; $("bCal").disabled = !o.enabled;
   $("calInfo").textContent = (o.calibration_points ? o.calibration_points + " point(s) saved, " : "not calibrated yet, ") + o.map_mode + " mode";
   $("parser").disabled = S.parser.fetching; $("parserNote").textContent = S.parser.fetching ? "downloading…" : S.parser.present ? "downloaded" : "not downloaded yet";

@@ -1,4 +1,8 @@
-"""Which way your camera looks, worked out from your own mouse and keys.
+"""Which way your camera looks: read from the minimap's view cone, filled in by your mouse and keys.
+
+The minimap draws the camera's view cone; screen/minimap_helper.py reads it about 15 times a
+second (set_cone). That is the source of truth whenever it's fresh. Between readings, or when
+the minimap can't be read, the mouse and keys below carry it.
 
 The game never sends camera direction or facing, and your client's packets are encrypted.
 But the camera turns with the mouse, and you walk with W/A/S/D relative to it. So:
@@ -16,6 +20,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 
 CAMERA_BUTTON = "BTN_RIGHT"
 # (forward, right) for each movement key
@@ -25,16 +30,22 @@ MIN_TURN_COUNTS = 200       # a "full circle" smaller than this was a mistake
 OFFSET_SMOOTH = 0.5         # share of each new offset reading that is taken
 OFFSET_JUMP = math.radians(60)  # a reading this far off the current offset is doubted
 OFFSET_CONFIRM = 2          # ...unless this many in a row agree with each other
+RELEASE_S = 0.5             # just let go of the movement keys: you stopped, the packets trail off
+CONE_FRESH_S = 0.6          # a minimap reading this recent is trusted outright
 
 
 class Camera:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, clock=time.monotonic):
+        self.clock = clock
+        self.cone = None                # map angle from the minimap's view cone
+        self.cone_time = -1e9
         self.cfg = cfg                  # the arrow settings; "turn_counts" = mouse counts per full turn
         self.lock = threading.Lock()
         self.counts = 0.0               # sideways mouse movement while turning, since start
         self.turning = False
         self.keys: set[str] = set()
         self.offset = None              # map angle the camera faces when counts == 0
+        self._released = -1e9
         self._cal_start = None
         self._doubts: list[float] = []
 
@@ -45,11 +56,25 @@ class Camera:
                 self.turning = down
             elif name in MOVE_KEYS:
                 (self.keys.add if down else self.keys.discard)(name)
+                if not self.keys:
+                    self._released = self.clock()
 
     def on_rel_x(self, dx: int) -> None:
         with self.lock:
             if self.turning or not self.cfg.get("turn_needs_button", False):
                 self.counts += dx
+
+    def set_cone(self, yaw: float) -> None:
+        """A minimap reading: the map angle your camera looks."""
+        self.cone, self.cone_time = yaw, self.clock()
+        rel = self.rel_yaw()
+        if rel is not None:
+            self.offset = _wrap(yaw - rel)  # keeps the mouse lined up for between readings
+            self._doubts.clear()
+
+    @property
+    def cone_fresh(self) -> bool:
+        return self.cone is not None and self.clock() - self.cone_time <= CONE_FRESH_S
 
     # -- calibration: one full circle
     @property
@@ -88,11 +113,30 @@ class Camera:
             return self.counts * 2 * math.pi / per
 
     def yaw(self):
-        """Map angle the camera faces, or None until calibrated and aligned."""
+        """Map angle the camera faces, or None if nothing tells us."""
+        if self.cone_fresh:
+            rel = self.rel_yaw()
+            # plus any mouse turn since that reading, if the mouse is calibrated
+            return self.cone if rel is None or self.offset is None else rel + self.offset
         rel = self.rel_yaw()
         if rel is None or self.offset is None:
             return None
         return rel + self.offset
+
+    def walk_world(self, at=None):
+        """Map angle your keys walk you, or None. With no key held (autorun, auto-path), the
+        way the camera looks is the best guess."""
+        yaw = self.yaw()
+        if yaw is None:
+            return None
+        with self.lock:
+            f = sum(MOVE_KEYS[k][0] for k in self.keys)
+            r = sum(MOVE_KEYS[k][1] for k in self.keys)
+        if f or r:
+            return yaw + math.atan2(r, f)
+        if (self.clock() if at is None else at) - self._released < RELEASE_S:
+            return None                 # you just stopped
+        return yaw
 
     def walk_rel(self):
         """Direction your keys are walking you, relative to the camera's start, or None."""

@@ -23,6 +23,7 @@ from PySide6.QtGui import (QColor, QFont, QGuiApplication, QPainter,
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .camera import Camera
+from .screen.feed import DEFAULT_REGION, screen_to_map_angle
 from .tracker import PositionTracker
 
 log = logging.getLogger("aion2helper")
@@ -886,6 +887,8 @@ class Bridge(QObject):
     command = Signal(str)
     snapshot = Signal(dict)
     status = Signal(str, bool)
+    cone = Signal(float)
+    minimap_status = Signal(str, bool)
 
 
 class OverlayController:
@@ -903,6 +906,12 @@ class OverlayController:
         self.bridge.snapshot.connect(self._on_snapshot)
         self.bridge.status.connect(self._on_status)
         self.feed = CaptureFeed(parser_dir, self.bridge.snapshot.emit, self.bridge.status.emit)
+        # the camera's direction, read from the minimap's view cone (Linux)
+        from .screen.feed import MinimapFeed
+        self.minimap = MinimapFeed(self.bridge.cone.emit, self.bridge.minimap_status.emit)
+        self.minimap_status = ("", False)
+        self.bridge.cone.connect(self._on_cone)
+        self.bridge.minimap_status.connect(self._on_minimap_status)
         self.radar = RadarWindow(self.model, self.cfg["radar"])
         self.map = MapLayer(self.model, self.cfg["map"], self.save)
         self.guide = GuideWindow(self.model, self.cfg["arrow"], self.cfg["map"])
@@ -928,6 +937,8 @@ class OverlayController:
             return
         self.radar.setVisible(bool(self.cfg["radar"].get("visible", True)))
         self._sync_arrow()
+        if self.cfg["arrow"].get("minimap", True) and not self.minimap.running:
+            self.minimap.start(tuple(self.cfg["arrow"].get("minimap_region") or ()) or DEFAULT_REGION)
         if not self.feed.running:
             self.model.on_status("Starting capture…", False)
             self.feed.start(self.cfg.get("char", ""), self.cfg.get("elevate", "pkexec"))
@@ -938,12 +949,14 @@ class OverlayController:
         for w in (self.radar, self.guide, self.map):
             w.hide()
         self.feed.stop()
+        self.minimap.stop()
         self.model.on_status("Overlay is off", False)
 
     def shutdown(self) -> None:
         if self.map.calibrating:
             self.map.finish_calibration()
         self.feed.stop()
+        self.minimap.stop()
 
     def save(self) -> None:
         self.settings.save()
@@ -974,6 +987,16 @@ class OverlayController:
     def _on_status(self, text: str, is_error: bool) -> None:
         self.model.on_status(text, is_error)
         (log.warning if is_error else log.info)("capture: %s", text)
+
+    def _on_cone(self, deg: float) -> None:
+        yaw = screen_to_map_angle(deg, self.cfg["map"]["m"])
+        if yaw is not None:
+            self.camera.set_cone(yaw)
+            self.guide.update()
+
+    def _on_minimap_status(self, text: str, is_error: bool) -> None:
+        self.minimap_status = (text, is_error)
+        (log.warning if is_error else log.info)("minimap: %s", text)
 
     def _advance(self) -> None:
         if self.model.advance():
@@ -1070,4 +1093,6 @@ class OverlayController:
                 "arrow_range_m": float(self.cfg["arrow"].get("range_m", 150.0)),
                 "arrow_mode": self.cfg["arrow"].get("mode", "heading"),
                 "camera_calibrated": self.camera.calibrated, "camera_calibrating": self.camera.calibrating,
-                "camera_aligned": self.camera.yaw() is not None, "last_reply": self.last_reply}
+                "camera_aligned": self.camera.yaw() is not None, "last_reply": self.last_reply,
+                "minimap_reading": self.camera.cone_fresh, "minimap_status": self.minimap_status[0],
+                "minimap_error": self.minimap_status[1]}

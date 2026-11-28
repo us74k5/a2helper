@@ -67,6 +67,7 @@ class PositionTracker:
         self._last_move = -1e9      # when the last movement packet was seen
         self._adv_time = 0.0        # estimate integrated up to this time
         self._moved_s = 0.0         # seconds spent moving since the last real reading
+        self._walk_s = 0.0          # ...counting only packet to packet (for learning your speed)
         self._est_cm = 0.0          # distance estimated since the last real reading
         # since the last real reading: where the keys and camera say you walked, with the
         # camera's map alignment left out (so the real path can tell us that alignment)
@@ -78,6 +79,8 @@ class PositionTracker:
         """Your client sent a movement packet: you are moving right now."""
         now = self.clock()
         self.advance(now)
+        if now - self._last_move <= MOVING_S:
+            self._walk_s += now - self._last_move   # packet to packet: surely walking
         self._last_move = now
 
     def advance(self, now=None):
@@ -89,8 +92,10 @@ class PositionTracker:
         if self.pos is None or moving <= 0.0:
             return False
         rel = self.camera.walk_rel() if self.camera else None
-        if rel is None and self.camera is not None and self.camera.rel_yaw() is not None:
-            return False                # keys let go: you stopped (packets trail off a moment later)
+        # judged at the start of the stretch being estimated, not when it's processed
+        walk = self.camera.walk_world(at=max(start, self._last_move)) if self.camera else None
+        if walk is None and self.camera is not None and self.camera.yaw() is not None:
+            return False                # you just let go of the keys; the packets trail off
         self._moved_s += moving
         dist = self.speed * moving
         if rel is None:
@@ -98,9 +103,8 @@ class PositionTracker:
         else:
             self._key_path[0] += math.cos(rel) * dist
             self._key_path[1] += math.sin(rel) * dist
-        if rel is not None and self.camera.yaw() is not None:
-            a = rel + self.camera.offset
-            way = (math.cos(a), math.sin(a))
+        if walk is not None:
+            way = (math.cos(walk), math.sin(walk))
         elif self.heading is not None:
             way = self.heading
         else:
@@ -166,6 +170,7 @@ class PositionTracker:
     def _snap_estimate(self, raw):
         self.estimate = raw
         self._moved_s = 0.0
+        self._walk_s = 0.0
         self._est_cm = 0.0
         self._key_path = [0.0, 0.0]
         self._unkeyed_cm = 0.0
@@ -186,9 +191,9 @@ class PositionTracker:
     def _learn_speed(self, raw):
         # how fast you really went while the movement packets said you were walking
         # (straight-line distance, so a walk with turns reads slow and is left out)
-        if self._moved_s < 1.0:
+        if self._walk_s < 1.0:
             return
-        seen = _dist2d(raw, self.pos) / self._moved_s
+        seen = _dist2d(raw, self.pos) / self._walk_s
         if MIN_WALK_CMPS * 0.5 <= seen <= MAX_WALK_CMPS * 1.5:
             self.speed = min(MAX_WALK_CMPS, max(MIN_WALK_CMPS, 0.5 * self.speed + 0.5 * seen))
 

@@ -25,7 +25,7 @@ class World:
 
     def __init__(self, true_offset_deg=37.0):
         self.c = Clock()
-        self.cam = Camera({"turn_counts": TURN})
+        self.cam = Camera({"turn_counts": TURN}, clock=self.c)
         self.tr = PositionTracker(clock=self.c, camera=self.cam)
         self.true_offset = math.radians(true_offset_deg)   # unknown to the app
         self.x, self.y = 100000.0, -50000.0
