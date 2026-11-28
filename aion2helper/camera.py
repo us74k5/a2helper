@@ -1,11 +1,11 @@
 """Which way your camera looks, worked out from your own mouse and keys.
 
 The game never sends camera direction or facing, and your client's packets are encrypted.
-But you turn the camera by holding the right mouse button and moving the mouse, and you walk
-with W/A/S/D relative to the camera. So:
+But the camera turns with the mouse, and you walk with W/A/S/D relative to it. So:
 
-  * camera turn = sideways mouse movement while the right button is held, times the
-    turn per mouse count (measured once: you turn one full circle and say when you're done);
+  * camera turn = sideways mouse movement times the turn per mouse count (measured once: you
+    turn one full circle and say when you're done). With "turn_needs_button" set in the arrow
+    settings, only movement while the right button is held counts (games that drag to turn);
   * which way that is on the map (the "offset") is learned from real positions: the way you
     really went between two of them, against the way your keys and camera said you walked.
 
@@ -48,7 +48,7 @@ class Camera:
 
     def on_rel_x(self, dx: int) -> None:
         with self.lock:
-            if self.turning:
+            if self.turning or not self.cfg.get("turn_needs_button", False):
                 self.counts += dx
 
     # -- calibration: one full circle
@@ -71,8 +71,8 @@ class Camera:
             turn = abs(self.counts - self._cal_start)
             self._cal_start = None
             if turn < MIN_TURN_COUNTS:
-                return ("hardly any camera turn was seen: hold the right mouse button and turn "
-                        "one full circle, then press Done")
+                return ("hardly any camera turn was seen: turn the camera one full circle with "
+                        "the mouse, then press Done")
             self.cfg["turn_counts"] = round(turn, 1)
             self.offset = None          # the old alignment used the old scale
             self._doubts.clear()

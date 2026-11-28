@@ -1041,7 +1041,7 @@ class OverlayController:
             return f"arrow on (pops up within {rng:.0f} m of a cube)" if on else "arrow off"
         if cmd == "camera-start":
             self.camera.start_calibration()
-            return "camera calibration: hold the right mouse button and turn one full circle"
+            return "camera calibration: turn the camera one full circle with the mouse"
         if cmd == "camera-done":
             reply = self.camera.finish_calibration()
             self.save()

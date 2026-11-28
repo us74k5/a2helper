@@ -61,8 +61,13 @@ class World:
 
 
 class TestCamera(unittest.TestCase):
-    def test_turning_only_counts_with_the_button_held(self):
+    def test_mouse_turns_the_camera(self):
         cam = Camera({"turn_counts": TURN})
+        cam.on_rel_x(900)
+        self.assertAlmostEqual(cam.rel_yaw(), math.pi / 2)
+
+    def test_drag_to_turn_games_count_only_with_the_button_held(self):
+        cam = Camera({"turn_counts": TURN, "turn_needs_button": True})
         cam.on_rel_x(900)
         self.assertEqual(cam.rel_yaw(), 0.0)
         cam.on_key("BTN_RIGHT", True)
