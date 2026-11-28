@@ -115,19 +115,46 @@ class Portal:
 
 
 class Frames:
-    """Keeps only the newest frame's minimap crop (BGRx rows, as bytes)."""
+    """Keeps only the newest frame's minimap crop (BGRx rows, as bytes).
+
+    The desktop is asked for at most MAX_FPS frames, and GStreamer cuts out the minimap
+    before Python sees anything. Copying every whole frame into Python (about 14 MB, at
+    the game's frame rate) took half a CPU core and could cost the game frames."""
+    MAX_FPS = 15
 
     def __init__(self, fd, node, region):
         self.region = region            # fractions of the monitor: x, y, w, h
         self.lock = threading.Lock()
         self.latest = None              # (width, height, bytes)
         self.count = 0
+        w, h = self._screen_size(fd, node)
+        fx, fy, fw, fh = region
+        x0, y0 = int(fx * w), int(fy * h)
+        cw, ch = max(8, int(fw * w)), max(8, int(fh * h))
         self.pipeline = Gst.parse_launch(
-            f"pipewiresrc fd={fd} path={node} ! videoconvert ! video/x-raw,format=BGRx ! "
+            f"pipewiresrc fd={os.dup(fd)} path={node} ! video/x-raw,max-framerate={self.MAX_FPS}/1 ! "
+            f"videocrop left={x0} top={y0} right={max(0, w - x0 - cw)} bottom={max(0, h - y0 - ch)} ! "
+            "videoconvert ! video/x-raw,format=BGRx ! "
             "appsink name=sink max-buffers=1 drop=true sync=false")
         self.sink = self.pipeline.get_by_name("sink")
         self.pipeline.set_state(Gst.State.PLAYING)
         threading.Thread(target=self._pump, daemon=True).start()
+
+    @staticmethod
+    def _screen_size(fd, node):
+        """The shared screen's size, from one frame (nothing is copied)."""
+        probe = Gst.parse_launch(f"pipewiresrc fd={os.dup(fd)} path={node} ! "
+                                 "video/x-raw,max-framerate=5/1 ! appsink name=sink max-buffers=1 drop=true sync=false")
+        sink = probe.get_by_name("sink")
+        probe.set_state(Gst.State.PLAYING)
+        try:
+            sample = sink.emit("try-pull-sample", 10 * Gst.SECOND)
+            if sample is None:
+                raise PortalError("screen sharing started but sent no picture")
+            s = sample.get_caps().get_structure(0)
+            return s.get_value("width"), s.get_value("height")
+        finally:
+            probe.set_state(Gst.State.NULL)
 
     def _pump(self):
         while True:
@@ -145,15 +172,12 @@ class Frames:
             try:
                 data = info.data
                 stride = info.size // h
-                fx, fy, fw, fh = self.region
-                x0, y0 = int(fx * w), int(fy * h)
-                cw, ch = max(8, int(fw * w)), max(8, int(fh * h))
-                crop = b"".join(data[(y0 + row) * stride + x0 * 4:(y0 + row) * stride + (x0 + cw) * 4]
-                                for row in range(ch))
+                crop = data if stride == w * 4 else b"".join(
+                    data[row * stride:row * stride + w * 4] for row in range(h))
             finally:
                 buf.unmap(info)
             with self.lock:
-                self.latest = (cw, ch, crop)
+                self.latest = (w, h, crop)
                 self.count += 1
 
 
@@ -183,7 +207,11 @@ def main():
     except (PortalError, GLib.Error) as e:
         emit({"t": "error", "msg": f"can't read the minimap: {e}"})
         return 1
-    frames = Frames(fd, node, region)
+    try:
+        frames = Frames(fd, node, region)
+    except (PortalError, GLib.Error) as e:
+        emit({"t": "error", "msg": f"can't read the minimap: {e}"})
+        return 1
     end = time.monotonic() + 10
     while frames.latest is None and time.monotonic() < end:
         time.sleep(0.05)
