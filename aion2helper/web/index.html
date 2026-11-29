@@ -76,6 +76,18 @@
     </div>
     <p class="note" id="attackNote"></p>
     <div id="sliders"></div>
+    <h3>Assassin: Insignia Explosion</h3>
+    <div class="row" style="margin-bottom:8px">
+      <button id="insAuto" title="While you play, tap Insignia Explosion when your target has 5 Insignia stacks">Auto at 5 stacks: off</button>
+      <span><label class="l" style="display:inline;margin-right:6px">Insignia Explosion key</label><span id="kInsignia"></span></span>
+      <span id="sIns" class="pill">Insignia: –</span>
+    </div>
+    <div class="row" style="margin-bottom:8px">
+      <button id="bInsWin" title="Five red circles on screen that fill with your stacks">Stack display</button>
+      <button id="bInsMove" title="Shows the display so you can drag it where you like; scroll on it to resize">Move display</button>
+      <span id="insMoveNote" class="note"></span>
+    </div>
+    <p class="note">The helper reads your Insignia stacks on your target from the game's traffic, with the same capture as the cube overlay. It runs while the stack display or auto is on, even with the cube overlay off (on Linux it asks for your password when it starts). A chime plays when they reach 5, whether auto is on or off. With auto on, take Insignia Explosion out of the game macro and put it on its own key here: the helper taps it while you hold the trigger and the stacks are at 5.</p>
   </section>
 
   <section class="card">
@@ -235,6 +247,12 @@ function renderStatic() {
   sl.push(slider({label: "Start delay", help: "Wait this long after you press the trigger before holding anything, so a quick right-click to turn the camera doesn't fire the macro. 0 = at once.",
     min: 0, max: 500, step: 10, unit: "ms", value: m.start_delay_ms, def: 0, onSave: (v) => save("macro", {start_delay_ms: v})}));
   $("sliders").replaceChildren(...sl);
+  const insClear = el("button", {class: "danger", style: "padding:2px 8px", title: "No key (switches auto off)", disabled: !m.insignia_key,
+    onclick: () => save("macro", {insignia_key: "", insignia_auto: false})}, "×");
+  $("kInsignia").replaceChildren(keyButton(m.insignia_key, (k) => save("macro", {insignia_key: k})), insClear);
+  $("insAuto").textContent = "Auto at 5 stacks: " + (m.insignia_auto ? "on" : "off"); $("insAuto").className = m.insignia_auto ? "on" : "";
+  $("insAuto").onclick = () => m.insignia_key || m.insignia_auto ? save("macro", {insignia_auto: !m.insignia_auto})
+    : toast("set the Insignia Explosion key first", true);
   for (const [id, name] of [["hMap", "map"], ["hCalibrate", "calibrate"], ["hRadar", "radar"], ["hArrow", "arrow"]]) {
     const clear = el("button", {class: "danger", style: "padding:2px 8px", title: "No hotkey", disabled: !h[name], onclick: () => save("hotkeys", {[name]: ""})}, "×");
     $(id).replaceChildren(keyButton(h[name], (k) => save("hotkeys", {[name]: k})), clear);
@@ -257,6 +275,13 @@ function renderLive() {
   pill("pMacro", "macro: " + mtext, mcls);
   $("macroState").textContent = ms.running ? "hold " + prettyKey(S.macro.trigger) + " to play" : "";
   $("mStart").disabled = ms.running && !ms.dry_run; $("mTest").disabled = ms.running && ms.dry_run; $("mStop").disabled = !ms.running;
+  const ins = o.capturing ? o.insignia : null;
+  pill("sIns", "Insignia: " + (ins == null ? "– (not capturing)" : "●".repeat(ins) + "○".repeat(5 - ins) + " " + ins + "/5"), ins === 5 ? "ok" : "");
+  $("bInsWin").textContent = "Stack display: " + (o.insignia_visible ? "on" : "off");
+  $("bInsWin").className = o.insignia_visible ? "on" : "";
+  $("bInsMove").textContent = o.insignia_moving ? "Done moving" : "Move display";
+  $("bInsMove").className = o.insignia_moving ? "primary" : "";
+  $("insMoveNote").textContent = o.insignia_moving ? "Drag it with the left mouse button, scroll on it to resize. Enter, Esc or right-click on it when done." : "";
   // overlay
   const ocls = !o.enabled ? "" : o.error ? "bad" : o.player ? "ok" : "warn";
   pill("pOverlay", "overlay: " + (!o.enabled ? "off" : o.player ? o.cubes + " cube" + (o.cubes === 1 ? "" : "s") : (o.capturing ? "waiting" : "not capturing")), ocls);
@@ -303,6 +328,8 @@ async function refresh(force) {
 
 $("mStart").onclick = () => run(() => api("/api/macro/start", {dry_run: false}), "macro started");
 $("mTest").onclick = () => run(() => api("/api/macro/start", {dry_run: true}), "test run: watch the log");
+$("bInsWin").onclick = () => overlayCmd("insignia");
+$("bInsMove").onclick = () => overlayCmd("insignia-move");
 $("mStop").onclick = () => run(() => api("/api/macro/stop", {}));
 $("ovToggle").onclick = () => save("overlay", {enabled: !S.overlay.enabled});
 $("bRadar").onclick = () => overlayCmd("radar"); $("bArrow").onclick = () => overlayCmd("arrow");

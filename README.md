@@ -60,6 +60,17 @@ swing on every hit, which is where the extra damage and mana come from), **tappe
 (if your macro needs the key to itself), or **left alone**. *Start delay* keeps a quick right-click
 to turn the camera from firing the macro.
 
+**Assassin: Insignia Explosion at 5 stacks.** The helper reads your Insignia stacks on the enemy
+you're stacking from the game's traffic (the same capture as the cube overlay; it runs while the
+stack display or auto is on, even with the cube overlay off) and shows them on the page. A
+chime plays when they reach 5. Switch on **Auto at 5 stacks** and it also taps Insignia
+Explosion for you while you hold the trigger: take Insignia Explosion out of the game macro, put it
+on its own key in the game, and set that key on the page. Switch auto off whenever you want to
+time it yourself; the chime still plays. Five red circles on an arc fill with your stacks on
+screen (**Stack display** switches them off). Press **Move display** to drag them where you like
+(scroll on them to resize, Enter when done). Linux: after updating, run `./install.sh` once more so
+the capture helper learns to read stacks.
+
 ### Cube overlay
 It starts with the program (switch it off on the page if you don't want it). Set the game to
 **borderless windowed**. The game only sends your position when you use a skill or dash, so do
@@ -106,6 +117,9 @@ M switches fixed/follow, Backspace clears the clicks.
   (`/usr/local/libexec/aion2-helper`), which drops root right away, before it loads anything from
   your home folder. Windows reads the traffic through Npcap. Only TCP ports 13328 and 13320 are
   looked at, and nothing is ever sent.
+- **Insignia stacks** come from the server's buff and debuff records, read with the layout
+  worked out by [A2Tools DPS Meter](https://github.com/taengu/A2Tools-DPS-Meter) and Seralth's
+  Daevalog (both GPL-3.0).
 - **Cube decoding** is the [Aion2CubeGPS](https://github.com/fokeiro2020/Aion2CubeGPS) project's
   work. Its license has not been established, so this program does not ship it: it downloads that
   one file to your computer (first start, or **Update parser**).

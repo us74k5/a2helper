@@ -20,10 +20,11 @@ import time
 
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QPainter,
-                           QPainterPath, QPen, QPolygonF)
+                           QPainterPath, QPen, QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .camera import Camera
+from .chime import play_chime
 from .settings import data_dir
 from .screen.feed import DEFAULT_REGION, screen_to_map_angle
 from .tracker import PositionTracker
@@ -731,6 +732,141 @@ def _mix(c1: QColor, c2: QColor, k: float) -> QColor:
                   int(c1.blue() + (c2.blue() - c1.blue()) * k))
 
 
+class InsigniaWindow(OverlayWindow):
+    """Assassin: five red circles on an arc that fill as your target's Insignia stacks build.
+
+    Click-through like the other overlays. In move mode (the page's Move button) it takes the
+    mouse: drag it anywhere, scroll to resize; Enter, Esc or a right-click puts it back and saves.
+    """
+
+    RED = QColor("#ff2d3d")
+    MIN_SIZE, MAX_SIZE = 90, 480
+
+    def __init__(self, model, cfg, on_save):
+        super().__init__(model)
+        self.cfg = cfg
+        self.on_save = on_save
+        self.stacks = 0
+        self.moving = False
+        self._grab = None
+        self._fit()
+        scr = QGuiApplication.primaryScreen().geometry()
+        x = cfg["x"] if cfg.get("x") is not None else scr.center().x() - self.width() // 2
+        y = cfg["y"] if cfg.get("y") is not None else int(scr.bottom() - scr.height() * 0.28)
+        self.move(int(x), int(y))
+
+    # -- geometry: the circles sit on the top of a circle, from 160 to 20 degrees
+    def _layout(self):
+        size = float(self.cfg.get("size") or 200)
+        rc, arc, pad = size * 0.075, size * 0.38, size * 0.06
+        cx, cy = size / 2, pad + rc + arc
+        pts = []
+        for i in range(5):
+            a = math.radians(-160 + 140 * i / 4)
+            pts.append(QPointF(cx + arc * math.cos(a), cy + arc * math.sin(a)))
+        height = cy - arc * math.sin(math.radians(20)) + rc + pad
+        return size, rc, arc, pts, height
+
+    def _fit(self):
+        size, _, _, _, height = self._layout()
+        self.resize(int(size), int(height))
+
+    def set_stacks(self, n: int) -> None:
+        if n != self.stacks:
+            self.stacks = n
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        clear_transparent(p, self.rect())
+        size, rc, arc, pts, _ = self._layout()
+        if self.moving:
+            p.setPen(QPen(CALIB, 1.5, Qt.DashLine))
+            p.setBrush(QColor(10, 16, 28, 150))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
+        full = self.stacks >= 5
+        for i, pt in enumerate(pts):
+            on = i < self.stacks
+            if on and full:            # a soft glow round every circle at 5
+                glow = QRadialGradient(pt, rc * 1.7)
+                glow.setColorAt(0.5, QColor(255, 45, 61, 120))
+                glow.setColorAt(1.0, QColor(255, 45, 61, 0))
+                p.setPen(Qt.NoPen)
+                p.setBrush(glow)
+                p.drawEllipse(pt, rc * 1.7, rc * 1.7)
+            if on:
+                g = QRadialGradient(QPointF(pt.x() - rc * 0.3, pt.y() - rc * 0.35), rc * 1.3)
+                g.setColorAt(0.0, QColor("#ff8a94"))
+                g.setColorAt(0.55, self.RED)
+                g.setColorAt(1.0, QColor("#a3101c"))
+                p.setBrush(g)
+                p.setPen(QPen(QColor("#ffd0d4") if full else QColor("#5c0a12"), max(1.5, rc * 0.1)))
+            else:
+                p.setBrush(QColor(20, 8, 10, 150))
+                p.setPen(QPen(QColor(255, 45, 61, 150), max(1.5, rc * 0.1)))
+            p.drawEllipse(pt, rc, rc)
+        if self.moving:
+            p.setPen(CALIB)
+            p.setFont(QFont("Sans", max(7, int(size / 26))))
+            top = pts[0].y() + rc
+            p.drawText(QRectF(0, top - rc * 0.2, size, self.height() - top), Qt.AlignCenter,
+                       "drag · scroll to resize · Enter when done")
+
+    # -- move mode
+    def set_moving(self, on: bool) -> None:
+        if on == self.moving:
+            return
+        self.moving = on
+        self._grab = None
+        self.setWindowFlags(INTERACTIVE_FLAGS if on else OVERLAY_FLAGS)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, not on)
+        if on:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.setFocus()
+        else:
+            self.cfg["x"], self.cfg["y"] = self.x(), self.y()
+            self.on_save()
+        self.update()
+
+    def mousePressEvent(self, e):
+        if not self.moving:
+            return
+        if e.button() == Qt.LeftButton:
+            self._grab = e.globalPosition().toPoint() - self.pos()
+        elif e.button() == Qt.RightButton:
+            self.set_moving(False)
+            self.on_done()
+
+    def mouseMoveEvent(self, e):
+        if self.moving and self._grab is not None:
+            self.move(e.globalPosition().toPoint() - self._grab)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._grab = None
+
+    def wheelEvent(self, e):
+        if not self.moving:
+            return
+        old = self.geometry()
+        size = float(self.cfg.get("size") or 200) * 1.08 ** (e.angleDelta().y() / 120.0)
+        self.cfg["size"] = int(max(self.MIN_SIZE, min(self.MAX_SIZE, size)))
+        self._fit()
+        self.move(old.center().x() - self.width() // 2, old.center().y() - self.height() // 2)
+        self.update()
+
+    def keyPressEvent(self, e):
+        if self.moving and e.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape):
+            self.set_moving(False)
+            self.on_done()
+
+    def on_done(self) -> None:
+        """Set by the controller: moving finished from the window itself."""
+
+
 class MapLayer(OverlayWindow):
     def __init__(self, model, cfg, on_save):
         super().__init__(model)
@@ -921,7 +1057,11 @@ class OverlayController:
         self.radar = RadarWindow(self.model, self.cfg["radar"])
         self.map = MapLayer(self.model, self.cfg["map"], self.save)
         self.guide = GuideWindow(self.model, self.cfg["arrow"], self.cfg["map"])
+        self.ins_win = InsigniaWindow(self.model, self.cfg["insignia"], self.save)
+        self.ins_win.on_done = self._sync_insignia
         self.last_reply = ""
+        self.on_insignia = None         # the macro's set_insignia: your stacks, from each snapshot
+        self.insignia = 0
         self.tick = QTimer()
         self.tick.timeout.connect(self._tick)  # keep "waiting" text fresh without new packets
         self.tick.start(500)
@@ -934,6 +1074,37 @@ class OverlayController:
     def start(self) -> None:
         if self.cfg.get("enabled", True):
             self.enable()
+        else:
+            self._sync_capture()
+        self._sync_insignia()
+
+    # The capture serves the cube overlay and the Assassin's Insignia stacks. It runs while either
+    # wants it, so the stack display and auto Insignia Explosion work with the cube overlay off.
+    def insignia_on(self) -> bool:
+        return bool(self.cfg["insignia"].get("visible", True)
+                    or self.settings.data["macro"].get("insignia_auto"))
+
+    def needs_capture(self) -> bool:
+        return bool(self.cfg.get("enabled", True)) or self.insignia_on()
+
+    def _start_capture(self) -> None:
+        from .parser_fetch import have_parser
+
+        if self.feed.running:
+            return
+        if not have_parser(self.feed.parser_dir):
+            self.model.on_status("The cube parser is not downloaded yet (use Download on the page)", True)
+            return
+        self.model.on_status("Starting capture…", False)
+        self.feed.start(self.cfg.get("char", ""), self.cfg.get("elevate", "pkexec"))
+
+    def _sync_capture(self) -> None:
+        if self.needs_capture():
+            self._start_capture()
+        elif self.feed.running:
+            self.feed.stop()
+            self._set_insignia(0)
+            self.model.on_status("Overlay is off", False)
 
     def enable(self) -> None:
         from .parser_fetch import have_parser
@@ -943,24 +1114,26 @@ class OverlayController:
             return
         self.radar.setVisible(bool(self.cfg["radar"].get("visible", True)))
         self._sync_arrow()
+        self._sync_insignia()
         if self.cfg["arrow"].get("minimap", True) and not self.minimap.running:
             self.minimap.start(tuple(self.cfg["arrow"].get("minimap_region") or ()) or DEFAULT_REGION)
-        if not self.feed.running:
-            self.model.on_status("Starting capture…", False)
-            self.feed.start(self.cfg.get("char", ""), self.cfg.get("elevate", "pkexec"))
+        self._start_capture()
 
     def disable(self) -> None:
+        """The cube overlay off. The capture keeps running if the Insignia display or auto needs it."""
         if self.map.calibrating:
             self.map.finish_calibration()
         for w in (self.radar, self.guide, self.map):
             w.hide()
-        self.feed.stop()
         self.minimap.stop()
-        self.model.on_status("Overlay is off", False)
+        self._sync_capture()
+        if not self.feed.running:
+            self.model.on_status("Overlay is off", False)
 
     def shutdown(self) -> None:
         if self.map.calibrating:
             self.map.finish_calibration()
+        self.ins_win.set_moving(False)     # keeps where you put it
         self.feed.stop()
         self.minimap.stop()
 
@@ -987,8 +1160,27 @@ class OverlayController:
         self.model.on_snapshot(msg)
         self._sync_arrow()
         fresh = self.model.new_cube_ids()
-        if fresh and self.cfg.get("alert_sound", True) and self.model.player:
+        if fresh and self.cfg.get("enabled", True) and self.cfg.get("alert_sound", True) and self.model.player:
             play_alert()
+        self._set_insignia(int(msg.get("ins") or 0))
+
+    def _set_insignia(self, n: int) -> None:
+        """Assassin: chime when your target reaches 5 Insignia stacks (whether or not the macro
+        fires Insignia Explosion for you), and tell the macro."""
+        if n >= 5 > self.insignia:
+            play_chime(data_dir())
+            log.info("Insignia: 5 stacks")
+        self.insignia = n
+        self.ins_win.set_stacks(n)
+        self._sync_insignia()
+        if self.on_insignia is not None:
+            self.on_insignia(n)
+
+    def _sync_insignia(self) -> None:
+        """The stack display: shown while it is switched on (or being moved)."""
+        want = self.ins_win.moving or bool(self.cfg["insignia"].get("visible", True))
+        if want != self.ins_win.isVisible():
+            self.ins_win.setVisible(want)
 
     def _on_status(self, text: str, is_error: bool) -> None:
         self.model.on_status(text, is_error)
@@ -1060,7 +1252,26 @@ class OverlayController:
             self.feed.stop()
             if on:
                 self.enable()
+            else:
+                self._sync_capture()
             return "capture restarted"
+        # The Insignia display works with the cube overlay off.
+        if cmd == "insignia":
+            vis = not self.cfg["insignia"].get("visible", True)
+            self.cfg["insignia"]["visible"] = vis
+            self.save()
+            if not vis:
+                self.ins_win.set_moving(False)
+            self._sync_insignia()
+            self._sync_capture()
+            return "Insignia display on" if vis else "Insignia display off"
+        if cmd == "insignia-move":
+            self.ins_win.set_moving(not self.ins_win.moving)
+            self._sync_insignia()
+            return "drag the Insignia display, then press Enter" if self.ins_win.moving else "Insignia display placed"
+        if cmd == "insignia-sync":       # auto Insignia Explosion switched on or off
+            self._sync_capture()
+            return ""
         if not on:
             return "the overlay is off"
         if cmd == "map":
@@ -1120,7 +1331,9 @@ class OverlayController:
         return {"enabled": bool(self.cfg.get("enabled", True)), "capturing": self.feed.running,
                 "status": m.status, "error": m.status_error,
                 "player": list(m.player) if m.player else None, "cubes": len(m.cubes),
-                "packets": m.packets, "facing_known": m.heading is not None,
+                "packets": m.packets, "insignia": self.insignia,
+                "insignia_visible": bool(self.cfg["insignia"].get("visible", True)),
+                "insignia_showing": self.ins_win.isVisible(), "insignia_moving": self.ins_win.moving, "facing_known": m.heading is not None,
                 "readings_dropped": m.tracker.rejected,
                 "map_visible": self.map.isVisible(), "calibrating": self.map.calibrating,
                 "calibration_points": len(self.cfg["map"]["points"]), "map_mode": self.cfg["map"]["mode"],

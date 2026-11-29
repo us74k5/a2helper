@@ -225,6 +225,58 @@ class TestWatcher(unittest.TestCase):
         self.assertLess(seen[0][0] - t, 0.1)
         mouse.close()
 
+    def test_a_settings_save_while_waiting_does_not_kill_the_watcher(self):
+        # Saving a setting closes and reopens every device. A device closed while the watcher
+        # waited on it used to be read anyway (os.read(None)): the thread died and the trigger
+        # stopped working until the program was restarted.
+        from aion2helper import input_linux as IL
+
+        class RealishDevice(PipeDevice):
+            def close(self):
+                super().close()
+                self.fd = None          # as linux_evdev.InputDevice does
+        mouse = RealishDevice("/dev/input/event1", "Logitech Mouse", [0x110, 0x111])
+        w = IL.EvdevWatcher(lambda n, d: None)
+        w._keys = {0x111: "BTN_RIGHT"}
+        w._devices = {mouse.path: mouse}
+        fd = mouse.fd
+        mouse.send((E.EV_KEY, 0x111, 1))
+        real_select = IL.select.select
+
+        def select_then_save(r, *a):
+            ready = real_select(r, *a)
+            w.set_keys({"BTN_RIGHT", "KEY_E"})      # the page saved a setting meanwhile
+            return ready
+        with mock.patch.object(IL.select, "select", select_then_save):
+            w._poll()                               # must not raise
+        self.assertTrue(mouse.closed)
+
+    def test_a_failing_callback_does_not_end_the_watcher(self):
+        from aion2helper import input_linux as IL
+        mouse = PipeDevice("/dev/input/event1", "Logitech Mouse", [0x110, 0x111])
+        seen = []
+        got = threading.Event()
+
+        def on_key(n, d):
+            seen.append(d)
+            if len(seen) == 1:
+                raise RuntimeError("boom")
+            got.set()
+        with mock.patch.object(IL, "list_devices", lambda: [mouse.path]), \
+             mock.patch.object(IL, "InputDevice", lambda p: mouse):
+            w = IL.EvdevWatcher(on_key)
+            w.set_keys({"BTN_RIGHT"})
+            w.start()
+            time.sleep(0.3)
+            mouse.send((E.EV_KEY, 0x111, 1))
+            time.sleep(0.2)
+            mouse.send((E.EV_KEY, 0x111, 0))
+            got.wait(2)
+            w.stop()
+        self.assertEqual(seen, [True, False])
+        mouse.close()
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,9 @@ Every class uses the game's own macro for its skill chain, so this is all the he
   * on/off key    -> pauses and resumes the whole thing while it runs
 Holding the basic attack (rather than tapping it) is what lets the macro cancel its swing on
 every hit, which is where the extra damage and mana come from.
+
+Assassin: with auto Insignia Explosion on, it also taps that key while you play and your target
+has 5 Insignia stacks. The count comes from the capture (set_insignia), so it needs the overlay.
 """
 
 from __future__ import annotations
@@ -19,6 +22,9 @@ from .keys import pretty
 
 log = logging.getLogger("aion2helper")
 TICK_S = 0.01
+INSIGNIA_FULL = 5
+INSIGNIA_RETRY_S = 0.3      # still 5 stacks after a tap (cooldown, out of range): try again this often
+INSIGNIA_STALE_S = 6.0      # the capture reports at least every 2 s; older than this, don't trust it
 
 
 class DryOutput:
@@ -65,7 +71,10 @@ class Macro:
         self._out = None
         self._down: set[str] = set()
         self._next_tap = 0.0
-        self._keys: tuple[str, str] = ("", "")
+        self._keys: tuple = ("", "", "")
+        self.insignia = 0
+        self._insignia_at = -1e9
+        self._next_insignia = 0.0
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -77,7 +86,7 @@ class Macro:
             if self.running:
                 self.stop()
             m = self.settings.snapshot()["macro"]
-            keys = [m["macro_key"]] + ([m["attack_key"]] if m["attack_mode"] != "off" else [])
+            keys = [k for k in self._device_keys(m) if k]
             self.error = ""
             self._out = DryOutput() if dry_run else self.output_factory(keys)
             self._keys = self._device_keys(m)
@@ -124,7 +133,17 @@ class Macro:
 
     @staticmethod
     def _device_keys(m: dict) -> tuple:
-        return (m["macro_key"], m["attack_key"] if m["attack_mode"] != "off" else "")
+        return (m["macro_key"], m["attack_key"] if m["attack_mode"] != "off" else "", m["insignia_key"])
+
+    # ── Insignia stacks from the capture (any thread) ──────────────────────
+    def set_insignia(self, stacks: int) -> None:
+        self.insignia = int(stacks)
+        self._insignia_at = self.clock()
+        if self.insignia >= INSIGNIA_FULL:
+            self._wake.set()
+
+    def insignia_ready(self, now: float) -> bool:
+        return self.insignia >= INSIGNIA_FULL and now - self._insignia_at < INSIGNIA_STALE_S
 
     # ── input from the key watcher ─────────────────────────────────────────
     def on_key(self, name: str, down: bool) -> None:
@@ -171,6 +190,12 @@ class Macro:
                 self._next_tap = now + m["attack_interval"]
         elif not want:
             self._next_tap = 0.0
+        if want and m["insignia_auto"] and m["insignia_key"] and self.insignia_ready(now):
+            if now >= self._next_insignia:
+                out.tap(m["insignia_key"], m["tap_hold_ms"] / 1000)
+                self._next_insignia = now + INSIGNIA_RETRY_S
+        elif not self.insignia_ready(now):
+            self._next_insignia = 0.0       # the next 5 stacks fire at once
 
     def _release_all(self) -> None:
         if self._out is None:
@@ -200,5 +225,6 @@ class Macro:
 
     def status(self) -> dict:
         return {"running": self.running, "dry_run": self.dry_run, "enabled": self.enabled,
-                "held": self.held, "active": bool(self._down) or (self.running and self.enabled and self.held),
+                "held": self.held, "insignia": self.insignia if self.clock() - self._insignia_at < INSIGNIA_STALE_S else None,
+                "active": bool(self._down) or (self.running and self.enabled and self.held),
                 "error": self.error}

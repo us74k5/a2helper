@@ -33,6 +33,10 @@ DEFAULTS: dict = {
         "attack_interval": 0.6,        # seconds between taps in tap mode
         "tap_hold_ms": 40,             # how long a tap holds the key down
         "start_delay_ms": 0,           # wait this long after the trigger goes down before holding keys
+        # Assassin: tap Insignia Explosion while you play once your target has 5 Insignia stacks
+        # (read from the capture, so the overlay must be on). A chime plays at 5 either way.
+        "insignia_auto": False,
+        "insignia_key": "",            # Insignia Explosion's key in the game ("" = not set)
     },
     "hotkeys": {                       # read-only: the game still sees these keys
         "map": "KEY_KPPLUS",
@@ -49,6 +53,8 @@ DEFAULTS: dict = {
         # mode "heading": points relative to the way you're moving; "north": relative to map-up.
         # visible switches the arrow on; it pops up only while a cube is within range_m.
         "arrow": {"visible": True, "x": None, "y": 90, "size": 220, "mode": "heading", "range_m": 150.0},
+        # Assassin: five circles that fill with your Insignia stacks; appears with your first stack.
+        "insignia": {"visible": True, "x": None, "y": None, "size": 200},
         "map": {
             "mode": "fixed",               # fixed: map stays put | follow: map is centered on you
             "m": [0.0, 0.02, -0.02, 0.0],  # 2x2 world(cm) -> screen(px), row-major
@@ -176,9 +182,19 @@ def validate(cfg: dict) -> None:
     for k in ("trigger", "toggle_key", "macro_key", "attack_key"):
         if not valid_key(m[k]):
             raise SettingsError(f"{k}: unknown key {m[k]!r}")
+    if not isinstance(m["insignia_auto"], bool):
+        raise SettingsError("insignia_auto must be true or false")
+    if m["insignia_key"] and not valid_key(m["insignia_key"]):
+        raise SettingsError(f"insignia_key: unknown key {m['insignia_key']!r}")
+    if m["insignia_auto"] and not m["insignia_key"]:
+        raise SettingsError("set the Insignia Explosion key before switching auto Insignia Explosion on")
     if m["attack_mode"] not in ATTACK_MODES:
         raise SettingsError(f"attack_mode must be one of {', '.join(ATTACK_MODES)}")
     pressed = {m["macro_key"]} | ({m["attack_key"]} if m["attack_mode"] != "off" else set())
+    if m["insignia_key"]:
+        if m["insignia_key"] in pressed:
+            raise SettingsError("the Insignia Explosion key is also the macro key or the basic attack")
+        pressed.add(m["insignia_key"])
     watched = {"trigger": m["trigger"], "on/off key": m["toggle_key"]}
     for name in HOTKEY_NAMES:
         k = cfg["hotkeys"].get(name, "")

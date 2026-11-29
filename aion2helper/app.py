@@ -116,6 +116,8 @@ class Api:
                 if section in ("macro", "hotkeys"):
                     self.watcher.set_keys(self.watched_keys())
                     self.macro.settings_changed()
+                if section == "macro" and "insignia_auto" in values:
+                    self.overlay.post("insignia-sync")     # auto needs the capture running
                 if section == "overlay" and ("char" in values or "elevate" in values):
                     self.overlay.post("restart-capture")
                 if section == "overlay" and "enabled" in values:
@@ -124,7 +126,8 @@ class Api:
             if path == "/api/overlay":
                 cmd = body["cmd"]
                 if cmd not in ("map", "map-off", "calibrate", "calibrate-reset", "radar", "arrow",
-                               "arrow-mode", "restart-capture", "camera-start", "camera-done"):
+                               "arrow-mode", "restart-capture", "camera-start", "camera-done",
+                               "insignia", "insignia-move", "insignia-sync"):
                     raise SettingsError(f"unknown overlay command {cmd!r}")
                 self.overlay.post(cmd)
                 return {}
@@ -198,6 +201,7 @@ def run(open_browser: bool | None = None, debug: bool = False) -> int:
     parser_dir = data_dir() / "upstream"
     macro = Macro(settings)
     overlay = OverlayController(settings, parser_dir)
+    overlay.on_insignia = macro.set_insignia   # Assassin: stacks from the capture to the macro
 
     def on_key(name: str, down: bool) -> None:
         macro.on_key(name, down)

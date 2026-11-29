@@ -196,37 +196,51 @@ class EvdevWatcher:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            with self._lock:
-                fds = {d.fd: (p, d) for p, d in self._devices.items()}
-            if not fds:
-                self._stop.wait(0.5)
-                continue
             try:
-                ready, _, _ = select.select(list(fds), [], [], 0.25)
-            except (OSError, ValueError):
-                self._rescan.set()
+                self._poll()
+            except Exception as e:  # a bad event or callback must not end the watcher
+                log.error("key watcher: %s", e)
+                self._stop.wait(0.1)
+
+    def _poll(self) -> None:
+        with self._lock:
+            fds = {d.fd: (p, d) for p, d in self._devices.items() if d.fd is not None}
+        if not fds:
+            self._stop.wait(0.5)
+            return
+        try:
+            ready, _, _ = select.select(list(fds), [], [], 0.25)
+        except (OSError, ValueError):
+            self._rescan.set()
+            return
+        for fd in ready:
+            path, dev = fds[fd]
+            with self._lock:
+                current = self._devices.get(path) is dev and dev.fd == fd
+            if not current:
+                continue        # set_keys closed it while we waited (a settings save)
+            try:
+                events = list(dev.read())
+            except BlockingIOError:
                 continue
-            for fd in ready:
-                path, dev = fds[fd]
-                try:
-                    events = list(dev.read())
-                except BlockingIOError:
+            except OSError:
+                self._drop(path)
+                continue
+            except Exception as e:  # never let the watcher die: the trigger would stop working
+                log.warning("reading %s failed: %s", path, e)
+                continue
+            for etype, code, value in events:
+                if etype == EV_REL and code == REL_X and self.on_rel_x:
+                    self.on_rel_x(value)
                     continue
-                except OSError:
-                    self._drop(path)
+                if etype != EV_KEY or value not in (0, 1):  # 2 = key repeat
                     continue
-                for etype, code, value in events:
-                    if etype == EV_REL and code == REL_X and self.on_rel_x:
-                        self.on_rel_x(value)
-                        continue
-                    if etype != EV_KEY or value not in (0, 1):  # 2 = key repeat
-                        continue
-                    name = self._keys.get(code)
-                    if name is None:
-                        continue
-                    with self._lock:
-                        self._pressed[(path, code)] = bool(value)
-                    self.on_key(name, bool(value))
+                name = self._keys.get(code)
+                if name is None:
+                    continue
+                with self._lock:
+                    self._pressed[(path, code)] = bool(value)
+                self.on_key(name, bool(value))
 
 
 def _signature(path: str):

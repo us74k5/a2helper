@@ -8,6 +8,7 @@ Snapshots are dicts:
    "pid":n,"fix":n,"own":bool}
   ("pid": your entity ID; "fix": counts your real positions, so a new one is seen even at the
    same spot; "own": the position is certainly yours, from OwnPosition)
+  ("ins": your Insignia stacks on the enemy you're stacking, 0-5; "ins_tgt": that enemy's id)
   ("mv": how many walking packets your client has sent; the overlay estimates walking from it)
   {"t":"info","msg":"..."}   {"t":"error","msg":"..."}
 """
@@ -201,6 +202,118 @@ class OwnPosition:
             self.fixes += 1
 
 
+# ── buffs and debuffs ("abnormals") ─────────────────────────────────────────
+# Layout from A2Tools DPS Meter / Seralth's Daevalog (both GPL-3.0), which read every add,
+# change and removal in 19 captures to the last byte with it:
+#   2a 38 <target> 01 <flags u8> <instance> <abnormal u32> <length i64> <end i64>
+#         <caster> <level u8> [flags & 2: <skill u32>] <u8> <x f32> <y f32> <z f32>   added
+#   2b 38 <target> <flags u8> <instance> ...the same from <abnormal> on                changed
+#   2c 38 <target> <n u8> (<kind u8> <instance> <reason u8>
+#         [kind & 7 == 7: <by> <skill u32> <effect u32>])*                             removed
+# A stacking abnormal is one instance per stack; `end` is the server's clock (ms since the epoch),
+# and `length` runs from the instance's start to `end` (-1: never ends).
+OP_ABN_REMOVED = 0x382C
+INSIGNIA = 130000011        # the Assassin's Insignia on a target (SkillAbnormal id; stacks to 5)
+INSIGNIA_MAX = 5
+
+
+def parse_abnormal(body: bytes):
+    """("set", target, instance, abnormal, length_ms, end_ms, caster) for an add or change,
+    ("removed", target, [instance, ...]) for a removal, or None (another record, or one that
+    does not end where the layout says)."""
+    if len(body) < 3:
+        return None
+    op = body[0] | body[1] << 8
+    try:
+        if op in (OP_BUFF_A, OP_BUFF_B):
+            target, at = read_varint(body, 2)
+            if op == OP_BUFF_A:
+                if body[at] != 1:
+                    return None
+                at += 1
+            flags = body[at]
+            instance, at = read_varint(body, at + 1)
+            abnormal, length, end = struct.unpack_from("<Iqq", body, at)
+            caster, at = read_varint(body, at + 20)
+            at += 1 + (4 if flags & 2 else 0) + 1        # level, skill, the byte before x y z
+            if at + 12 != len(body):
+                return None
+            return ("set", target, instance, abnormal, length, end, caster)
+        if op == OP_ABN_REMOVED:
+            target, at = read_varint(body, 2)
+            n = body[at]
+            at += 1
+            gone = []
+            for _ in range(n):
+                kind = body[at]
+                instance, at = read_varint(body, at + 1)
+                at += 1                                   # reason
+                if kind & 7 == 7:
+                    at = read_varint(body, at)[1] + 8
+                gone.append(instance)
+            return ("removed", target, gone) if at == len(body) else None
+    except (ValueError, IndexError, struct.error):
+        return None
+    return None
+
+
+class Insignia:
+    """How many of your Insignia stacks are on the enemy you're putting them on.
+
+    Each stack is a live instance of the Insignia abnormal on the target, cast by you. "The
+    enemy" is the one that got your newest stack (Insignia Explosion hits your target, and that
+    is who you are stacking). A stack goes when its removal record comes or its time runs out;
+    a sixth pushes out the oldest without any record, so only the newest five count.
+    """
+
+    def __init__(self, wall_ms=lambda: time.time() * 1000.0):
+        self.wall_ms = wall_ms
+        self.target = None
+        self._stacks = {}           # target -> {instance: local end in ms, or None}
+        self._skew = 0.0            # server clock minus ours, from fresh adds
+
+    def on_s2c(self, body: bytes, me) -> bool:
+        """Feed one record; True if your stacks may have changed."""
+        if len(body) >= 2 and (body[0] | body[1] << 8) == OP_MAP_LOAD:
+            changed = bool(self._stacks)
+            self._stacks.clear()
+            self.target = None
+            return changed
+        rec = parse_abnormal(body)
+        if rec is None:
+            return False
+        if rec[0] == "removed":
+            on = self._stacks.get(rec[1])
+            if not on:
+                return False
+            hit = [inst for inst in rec[2] if inst in on]
+            for inst in hit:
+                del on[inst]
+            return bool(hit)
+        _, target, instance, abnormal, length, end, caster = rec
+        if abnormal != INSIGNIA or me is None or caster != me:
+            return False
+        now = self.wall_ms()
+        if body[0] == (OP_BUFF_A & 0xFF) and length >= 0:
+            self._skew = (end - length) - now   # a new stack starts about now
+        on = self._stacks.setdefault(target, {})
+        on.pop(instance, None)                  # renewed: it is the newest again
+        on[instance] = (end - self._skew) if length >= 0 else None
+        while len(on) > INSIGNIA_MAX:
+            on.pop(next(iter(on)))
+        self.target = target
+        return True
+
+    def count(self) -> int:
+        on = self._stacks.get(self.target)
+        if not on:
+            return 0
+        now = self.wall_ms()
+        for inst in [i for i, end in on.items() if end is not None and end <= now]:
+            del on[inst]
+        return min(len(on), INSIGNIA_MAX)
+
+
 def load_parser(parser_dir: str):
     """Import the upstream Aion2CubeGPS parser without its Windows/Tk dependencies."""
     # It imports tkinter, psutil and scapy at the top but only uses them in its own window and
@@ -244,10 +357,14 @@ class Session:
         self.state.on_update_callback = self.mark
         # Your position is read here, not taken from the parser (see OwnPosition).
         self.own = OwnPosition()
+        self.insignia = Insignia()      # your Insignia stacks on your target (Assassin)
+        self.ins_sent = 0
         orig = getattr(self.engine, "handle_frame", None)
         if orig is not None:
             def handle_frame(body, *a, **k):
                 self.own.on_s2c(body)
+                if self.insignia.on_s2c(body, self.own.me):
+                    self.dirty = True
                 orig(body, *a, **k)
             self.engine.handle_frame = handle_frame   # the parser's nested calls go through here too
         self.pkts = 0
@@ -279,6 +396,10 @@ class Session:
 
     def maybe_send(self, force: bool = False) -> None:
         now = time.monotonic()
+        ins = self.insignia.count()     # stacks also run out with no packet saying so
+        if ins != self.ins_sent:
+            self.dirty = True
+            force = True                # the macro waits on this: don't hold it back
         if not (self.dirty or force) or (now - self.last_sent < self.min_dt and not force):
             return
         with self.state.lock:
@@ -290,7 +411,8 @@ class Session:
         # until a record of yours arrives, the parser's guess (zone entry is reliable there)
         pos = own.pos or parser_pos
         payload = {"t": "snap", "player": [round(v, 1) for v in pos] if pos else None, "cubes": cubes,
-                   "pid": own.me, "fix": own.fixes, "own": own.pos is not None}
+                   "pid": own.me, "fix": own.fixes, "own": own.pos is not None,
+                   "ins": ins, "ins_tgt": self.insignia.target}
         if moves is not None:
             payload["mv"] = moves   # your client's movement packets: the overlay estimates walking from them
         key = json.dumps(payload, sort_keys=True)
@@ -298,5 +420,6 @@ class Session:
             payload["pkts"] = self.pkts
             self.emit(payload)
             self.last_key = key
+            self.ins_sent = ins
         self.last_sent = now
         self.dirty = False
